@@ -982,6 +982,11 @@ fun SettingsTab(
                     6
                 ) to (Icons.Default.DateRange to MC.StatusIdle),
                 Triple(
+                    if (appLanguage == "am") "የፍሊት ንፅፅር ሪፖርት" else if (appLanguage == "om") "Gabaasa Madaallii" else "Fleet Comparison Report",
+                    "Compare distance, speed, idle time, and violations across all vehicles",
+                    8
+                ) to (Icons.Default.CompareArrows to MC.AccentSecondary),
+                Triple(
                     if (appLanguage == "am") "የቀጥታ ማንቂያዎችና ማሳወቂያዎች" else if (appLanguage == "om") "Akeekkachiisa Haaraya" else "Alerts & Live Notifications",
                     "Review active geographical fence violations and security logs",
                     7

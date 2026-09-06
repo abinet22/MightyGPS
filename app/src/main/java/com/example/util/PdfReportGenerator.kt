@@ -394,3 +394,119 @@ fun sharePdfReport(context: Context, file: File, deviceName: String) {
         e.printStackTrace()
     }
 }
+
+fun generateFleetComparisonPdf(
+    context: Context,
+    reportTimeframe: String,
+    rows: List<com.example.data.model.VehicleComparisonRow>,
+    isMetric: Boolean
+): File? {
+    val pdfDocument = PdfDocument()
+    var pageNumber = 1
+    var pageInfo = PdfDocument.PageInfo.Builder(595, 842, pageNumber).create()
+    var page = pdfDocument.startPage(pageInfo)
+    var canvas = page.canvas
+
+    val paint = Paint()
+    val textPaint = Paint().apply { isAntiAlias = true }
+    var y = 30f
+
+    fun drawHeader() {
+        paint.color = AndroidColor.parseColor("#0F172A")
+        canvas.drawRect(20f, y, 575f, y + 60f, paint)
+        textPaint.color = AndroidColor.WHITE
+        textPaint.textSize = 16f
+        textPaint.isFakeBoldText = true
+        canvas.drawText("FLEET COMPARISON REPORT", 35f, y + 30f, textPaint)
+        textPaint.textSize = 9f
+        textPaint.isFakeBoldText = false
+        canvas.drawText("Timeframe: $reportTimeframe • Vehicles: ${rows.size} • Generated: ${
+            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
+        }", 35f, y + 46f, textPaint)
+        y += 75f
+
+        // Table header row
+        val cols = listOf("Vehicle", "Distance", "Avg Spd", "Max Spd", "Idle", "Stops", "Violations", "Fuel(L)")
+        val colX = listOf(25f, 175f, 260f, 330f, 400f, 460f, 500f, 555f)
+        paint.color = AndroidColor.parseColor("#E2E8F0")
+        canvas.drawRect(20f, y, 575f, y + 18f, paint)
+        textPaint.color = AndroidColor.parseColor("#0F172A")
+        textPaint.textSize = 8f
+        textPaint.isFakeBoldText = true
+        cols.forEachIndexed { i, c -> canvas.drawText(c, colX[i], y + 12f, textPaint) }
+        y += 22f
+    }
+
+    fun ensureSpace(needed: Float) {
+        if (y + needed > 800f) {
+            pdfDocument.finishPage(page)
+            pageNumber++
+            pageInfo = PdfDocument.PageInfo.Builder(595, 842, pageNumber).create()
+            page = pdfDocument.startPage(pageInfo)
+            canvas = page.canvas
+            y = 30f
+            drawHeader()
+        }
+    }
+
+    drawHeader()
+
+    val sortedRows = rows.sortedByDescending { it.totalDistanceKm }
+    val colX = listOf(25f, 175f, 260f, 330f, 400f, 460f, 500f, 555f)
+    sortedRows.forEachIndexed { idx, r ->
+        ensureSpace(20f)
+        if (idx % 2 == 1) {
+            paint.color = AndroidColor.parseColor("#F8FAFC")
+            canvas.drawRect(20f, y, 575f, y + 18f, paint)
+        }
+        textPaint.color = if (r.failed) AndroidColor.parseColor("#EF4444") else AndroidColor.parseColor("#1E293B")
+        textPaint.textSize = 8f
+        textPaint.isFakeBoldText = false
+
+        val values = if (r.failed) {
+            listOf(r.deviceName, "—", "—", "—", "—", "—", "—", "—")
+        } else {
+            listOf(
+                r.deviceName,
+                UnitFormatter.distance(r.totalDistanceKm, isMetric),
+                UnitFormatter.speed(r.avgSpeedKmh, isMetric),
+                UnitFormatter.speed(r.maxSpeedKmh, isMetric),
+                TelemetrySanitizerService.formatDurationCompact(r.idleDurationMs),
+                r.stopCount.toString(),
+                r.speedingViolations.toString(),
+                String.format(Locale.US, "%.1f", r.fuelLiters)
+            )
+        }
+        values.forEachIndexed { i, v -> canvas.drawText(v, colX[i], y + 13f, textPaint) }
+        y += 20f
+    }
+
+    // Fleet summary footer
+    ensureSpace(50f)
+    y += 10f
+    paint.color = AndroidColor.parseColor("#0F172A")
+    canvas.drawRect(20f, y, 575f, y + 40f, paint)
+    textPaint.color = AndroidColor.WHITE
+    textPaint.textSize = 9f
+    textPaint.isFakeBoldText = true
+    val totalDist = rows.sumOf { it.totalDistanceKm }
+    val totalViolations = rows.sumOf { it.speedingViolations }
+    canvas.drawText(
+        "Fleet Total Distance: ${UnitFormatter.distance(totalDist, isMetric)}   •   Total Violations: $totalViolations",
+        32f, y + 24f, textPaint
+    )
+
+    pdfDocument.finishPage(page)
+
+    val file = File(context.cacheDir, "Fleet_Comparison_${reportTimeframe.replace(" ", "_")}.pdf")
+    return try {
+        FileOutputStream(file).use { pdfDocument.writeTo(it) }
+        pdfDocument.close()
+        file
+    } catch (e: IOException) {
+        e.printStackTrace()
+        pdfDocument.close()
+        null
+    }
+}
+

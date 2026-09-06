@@ -15,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -52,6 +53,11 @@ class TraccarRepository(private val context: Context) {
     private val stopsCache = LruCache<String, List<ReportStop>>(30)
     private val eventsCache = LruCache<String, List<Event>>(30)
 
+    // Remembers whether /api/reports/route is unavailable for the current session,
+    // so we don't pay a full request+timeout penalty on every subsequent call before falling back.
+    @Volatile
+    private var routeReportEndpointUnavailable = false
+
     fun clearReportCaches() {
         routeCache.evictAll()
         summaryCache.evictAll()
@@ -84,6 +90,7 @@ class TraccarRepository(private val context: Context) {
     fun initializeServices() {
         try {
             val serverUrl = sessionManager.serverUrl
+            routeReportEndpointUnavailable = false
             if (isDemo()) {
                 Log.d(TAG, "Configuring Sandbox Demo Simulation Mode...")
                 traccarApi = null
@@ -260,6 +267,7 @@ class TraccarRepository(private val context: Context) {
         sessionManager.logout()
         com.example.data.api.TraccarCookieJar.clear()
         clearReportCaches()
+        routeReportEndpointUnavailable = false
         initializeServices()
         _realtimePositions.value = emptyMap()
         _realtimeDevices.value = emptyList()
@@ -531,16 +539,19 @@ class TraccarRepository(private val context: Context) {
                     // Fallback calculate summary from route history
                     val route = getRouteHistory(deviceId, from, to)
                     if (route.isNotEmpty()) {
-                        val maxSpd = route.maxOfOrNull { it.speed } ?: 0.0
-                        val avgSpd = route.map { it.speed }.average()
-                        var distMeters = 0.0
-                        for (i in 0 until route.size - 1) {
-                            val p1 = route[i]
-                            val p2 = route[i + 1]
-                            distMeters += com.example.util.GeofenceUtils.calculateDistanceMeters(
-                                p1.latitude, p1.longitude,
-                                p2.latitude, p2.longitude
-                            )
+                        val (maxSpd, avgSpd, distMeters) = withContext(Dispatchers.Default) {
+                            val max = route.maxOfOrNull { it.speed } ?: 0.0
+                            val avg = route.map { it.speed }.average()
+                            var dist = 0.0
+                            for (i in 0 until route.size - 1) {
+                                val p1 = route[i]
+                                val p2 = route[i + 1]
+                                dist += com.example.util.GeofenceUtils.calculateDistanceMeters(
+                                    p1.latitude, p1.longitude,
+                                    p2.latitude, p2.longitude
+                                )
+                            }
+                            Triple(max, avg, dist)
                         }
                         val devName = _realtimeDevices.value.find { it.id == deviceId }?.name ?: "Device #$deviceId"
                         listOf(
@@ -822,29 +833,43 @@ class TraccarRepository(private val context: Context) {
             list
         } else {
             val api = traccarApi ?: return emptyList()
-            val raw = try {
-                api.getRouteReport(deviceId, from, to)
-            } catch (e: retrofit2.HttpException) {
-                if (e.code() == 401 || e.code() == 403 || e.code() == 404) {
-                    try {
-                        api.getPositions(deviceId, from, to)
-                    } catch (e2: Exception) {
-                        Log.w(TAG, "getPositions fallback failed: ${e2.message}")
-                        emptyList()
-                    }
-                } else {
-                    Log.w(TAG, "getRouteReport failed with code ${e.code()}: ${e.message}")
-                    emptyList()
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "getRouteHistory error: ${e.message}")
+            val raw = if (routeReportEndpointUnavailable) {
+                // Already know this server doesn't serve /api/reports/route this session — go straight to positions
                 try {
                     api.getPositions(deviceId, from, to)
                 } catch (e2: Exception) {
+                    Log.w(TAG, "getPositions (remembered fallback) failed: ${e2.message}")
                     emptyList()
                 }
+            } else {
+                try {
+                    api.getRouteReport(deviceId, from, to)
+                } catch (e: retrofit2.HttpException) {
+                    if (e.code() == 401 || e.code() == 403 || e.code() == 404) {
+                        routeReportEndpointUnavailable = true
+                        Log.w(TAG, "getRouteReport unavailable (HTTP ${e.code()}); switching to getPositions for this session")
+                        try {
+                            api.getPositions(deviceId, from, to)
+                        } catch (e2: Exception) {
+                            Log.w(TAG, "getPositions fallback failed: ${e2.message}")
+                            emptyList()
+                        }
+                    } else {
+                        Log.w(TAG, "getRouteReport failed with code ${e.code()}: ${e.message}")
+                        emptyList()
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "getRouteHistory error: ${e.message}")
+                    try {
+                        api.getPositions(deviceId, from, to)
+                    } catch (e2: Exception) {
+                        emptyList()
+                    }
+                }
             }
-            com.example.util.PositionSanitizer.sanitize(raw)
+            withContext(Dispatchers.Default) {
+                com.example.util.PositionSanitizer.sanitize(raw)
+            }
         }
         if (result.isNotEmpty()) {
             routeCache.put(cacheKey, result)

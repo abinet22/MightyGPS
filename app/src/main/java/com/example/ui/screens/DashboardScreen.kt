@@ -347,7 +347,7 @@ fun DashboardScreen(
                                     tint = Color.White
                                 )
                             }
-                        } else if (currentTab == 3 || currentTab == 4 || currentTab == 6 || currentTab == 7) {
+                        } else if (currentTab == 3 || currentTab == 4 || currentTab == 6 || currentTab == 7 || currentTab == 8) {
                             IconButton(onClick = { currentTab = 5 }) {
                                 Icon(
                                     imageVector = Icons.Default.ArrowBack,
@@ -954,6 +954,12 @@ fun DashboardScreen(
                             geofenceAlertHistory = geofenceAlertHistory,
                             onClearAlertHistory = { geofenceAlertHistory = emptyList() },
                             appLanguage = appLanguage
+                        )
+                    }
+                    8 -> {
+                        FleetComparisonScreen(
+                            viewModel = viewModel,
+                            devices = devices
                         )
                     }
                 }

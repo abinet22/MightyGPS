@@ -95,17 +95,20 @@ fun PlaybackTab(
         com.example.util.GeofenceUtils.calculateDistanceMeters(lat1, lon1, lat2, lon2) / 1000.0
     }
 
-    val calculateCumulativeDistance: (List<Position>, Int) -> Double = { trail, endIndex ->
-        var dist = 0.0
-        val limit = endIndex.coerceAtMost(trail.size - 1)
-        for (i in 0 until limit) {
-            val p1 = trail.getOrNull(i)
-            val p2 = trail.getOrNull(i + 1)
-            if (p1 != null && p2 != null) {
-                dist += calculateDistance(p1.latitude, p1.longitude, p2.latitude, p2.longitude)
-            }
+    // Precompute prefix-sum distances once per route load, instead of O(n) work per scrub frame (was O(n^2) total)
+    val cumulativeDistancePrefix: DoubleArray = remember(routeHistory) {
+        val prefix = DoubleArray(routeHistory.size)
+        for (i in 1 until routeHistory.size) {
+            val p1 = routeHistory[i - 1]
+            val p2 = routeHistory[i]
+            prefix[i] = prefix[i - 1] + calculateDistance(p1.latitude, p1.longitude, p2.latitude, p2.longitude)
         }
-        dist
+        prefix
+    }
+
+    val calculateCumulativeDistance: (List<Position>, Int) -> Double = { trail, endIndex ->
+        val limit = endIndex.coerceIn(0, trail.size - 1)
+        cumulativeDistancePrefix.getOrElse(limit) { 0.0 }
     }
 
     // Date and Time picker triggers
