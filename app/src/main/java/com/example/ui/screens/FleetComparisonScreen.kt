@@ -697,16 +697,20 @@ fun FleetComparisonScreen(
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = {
-                                val csv = FleetComparisonManager.buildCsv(sortedRows, isMetric)
-                                val file = File(context.cacheDir, "fleet_comparison.csv")
-                                FileOutputStream(file).use { it.write(csv.toByteArray()) }
-                                val uri = androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
-                                val intent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/csv"
-                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                scope.launch {
+                                    val uri = withContext(Dispatchers.IO) {
+                                        val csv = FleetComparisonManager.buildCsv(sortedRows, isMetric)
+                                        val file = File(context.cacheDir, "fleet_comparison.csv")
+                                        FileOutputStream(file).use { it.write(csv.toByteArray()) }
+                                        androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
+                                    }
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/csv"
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(intent, "Export CSV"))
                                 }
-                                context.startActivity(Intent.createChooser(intent, "Export CSV"))
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = MC.Surface2),
                             modifier = Modifier.weight(1f),
@@ -742,14 +746,31 @@ fun FleetComparisonScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(sortedRows, key = { it.deviceId }) { row ->
-                            Card(colors = CardDefaults.cardColors(containerColor = MC.Surface1), shape = RoundedCornerShape(10.dp)) {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = MC.Surface1),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
                                 Column(modifier = Modifier.padding(12.dp)) {
-                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                                         Text(row.deviceName, color = MC.TextPrimary, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                                         if (row.failed) {
                                             Text("Failed to load", color = MC.StatusOffline, style = MaterialTheme.typography.labelSmall)
-                                        } else if (row.speedingViolations > 0) {
-                                            Text("${row.speedingViolations} violations", color = MC.StatusOffline, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                        } else {
+                                            Text(
+                                                text = if (row.speedingViolations < 0) "Tap for details" else "${row.speedingViolations} violations",
+                                                color = if (row.speedingViolations < 0) MC.TextTertiary else if (row.speedingViolations > 0) MC.StatusOffline else MC.TextSecondary,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = if (row.speedingViolations > 0) FontWeight.Bold else FontWeight.Normal,
+                                                modifier = Modifier.clickable {
+                                                    if (row.speedingViolations < 0) {
+                                                        scope.launch {
+                                                            val detail = viewModel.queryFleetComparisonRowDetail(row.deviceId, periodType)
+                                                            val idx = rows.indexOfFirst { it.deviceId == row.deviceId }
+                                                            if (idx >= 0) rows[idx] = detail
+                                                        }
+                                                    }
+                                                }
+                                            )
                                         }
                                     }
                                     if (!row.failed) {
@@ -758,7 +779,11 @@ fun FleetComparisonScreen(
                                             Text(UnitFormatter.distance(row.totalDistanceKm, isMetric), color = MC.AccentPrimary, style = MaterialTheme.typography.bodySmall)
                                             Text(UnitFormatter.speed(row.avgSpeedKmh, isMetric) + " avg", color = MC.TextSecondary, style = MaterialTheme.typography.bodySmall)
                                             Text(UnitFormatter.speed(row.maxSpeedKmh, isMetric) + " max", color = MC.TextSecondary, style = MaterialTheme.typography.bodySmall)
-                                            Text("${row.stopCount} stops", color = MC.TextSecondary, style = MaterialTheme.typography.bodySmall)
+                                            Text(
+                                                text = if (row.stopCount < 0) "— stops" else "${row.stopCount} stops",
+                                                color = if (row.stopCount < 0) MC.TextTertiary else MC.TextSecondary,
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
                                         }
                                     }
                                 }

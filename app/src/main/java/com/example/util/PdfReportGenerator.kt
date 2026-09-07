@@ -472,8 +472,8 @@ fun generateFleetComparisonPdf(
                 UnitFormatter.speed(r.avgSpeedKmh, isMetric),
                 UnitFormatter.speed(r.maxSpeedKmh, isMetric),
                 TelemetrySanitizerService.formatDurationCompact(r.idleDurationMs),
-                r.stopCount.toString(),
-                r.speedingViolations.toString(),
+                if (r.stopCount < 0) "—" else r.stopCount.toString(),
+                if (r.speedingViolations < 0) "—" else r.speedingViolations.toString(),
                 String.format(Locale.US, "%.1f", r.fuelLiters)
             )
         }

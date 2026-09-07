@@ -22,11 +22,10 @@ object FleetComparisonManager {
      * instead of blocking the whole comparison on the slowest vehicle/request.
      *
      * Performance optimizations:
-     * 1. No raw-route fetch: Uses queryEventsReport(type="alarm") filtered for overspeed/alarm,
-     *    avoiding downloading and sanitizing thousands of raw GPS points per vehicle.
-     * 2. No duplicate stops call: Reuses the stops list already fetched by queryReconciledPeriodReport.
+     * 1. Ultra-fast single-call path: Invokes queryFleetComparisonRowFast which issues only 1
+     *    summary report call (daily=false) with no stops/alarms overhead.
+     * 2. Lazy Detail Loading: idle, stops, and speeding violations are deferred until tapped in UI.
      * 3. withTimeoutOrNull per vehicle prevents slow or unreachable devices from starving semaphore permits.
-     * 4. MAX_CONCURRENT_REQUESTS increased from 4 to 6 safely due to eliminated heavy payloads.
      */
     fun generateStream(
         viewModel: TraccarViewModel,
@@ -37,61 +36,14 @@ object FleetComparisonManager {
         val jobs = deviceIds.map { devId ->
             launch(Dispatchers.IO) {
                 semaphore.withPermit {
-                    val devName = viewModel.devices.value.find { it.id == devId }?.name
-                        ?: "Device #$devId"
+                    val devName = viewModel.devices.value.find { it.id == devId }?.name ?: "Device #$devId"
                     try {
-                        val rowResult = withTimeoutOrNull(PER_DEVICE_TIMEOUT_MS) {
-                            val period = viewModel.queryReconciledPeriodReport(devId, periodType)
-
-                            // 1. Cheap event-based overspeed count instead of full raw GPS route fetch
-                            val speedingViolationsCount = runCatching {
-                                querySpeedingViolationReport(
-                                    viewModel = viewModel,
-                                    deviceId = devId,
-                                    from = period.fromUtc,
-                                    to = period.toUtc
-                                )
-                            }.getOrDefault(0)
-
-                            // 2. Stops list directly from period report (no duplicate queryStopsReport network call)
-                            val stopCount = period.stops.size
-
-                            VehicleComparisonRow(
-                                deviceId = devId,
-                                deviceName = devName,
-                                totalDistanceKm = period.totalDistanceKm,
-                                avgSpeedKmh = period.weightedAverageSpeedKmh,
-                                maxSpeedKmh = period.maxSpeedKmh,
-                                idleDurationMs = period.totalIdleDurationMs,
-                                movingDurationMs = period.totalMovingDurationMs,
-                                stopCount = stopCount,
-                                speedingViolations = speedingViolationsCount,
-                                fuelLiters = period.totalFuelLiters,
-                                engineHoursMs = period.totalEngineHoursMs
-                            )
+                        val row = withTimeoutOrNull(PER_DEVICE_TIMEOUT_MS) {
+                            viewModel.queryFleetComparisonRowFast(devId, periodType)
                         }
-
-                        if (rowResult != null) {
-                            trySend(rowResult)
-                        } else {
-                            // Timed out fetching data for this device
-                            trySend(
-                                VehicleComparisonRow(
-                                    deviceId = devId,
-                                    deviceName = devName,
-                                    failed = true
-                                )
-                            )
-                        }
+                        trySend(row ?: VehicleComparisonRow(deviceId = devId, deviceName = devName, failed = true))
                     } catch (e: Exception) {
-                        // Don't let one failed vehicle block or crash the rest of the comparison
-                        trySend(
-                            VehicleComparisonRow(
-                                deviceId = devId,
-                                deviceName = devName,
-                                failed = true
-                            )
-                        )
+                        trySend(VehicleComparisonRow(deviceId = devId, deviceName = devName, failed = true))
                     }
                 }
             }
@@ -110,38 +62,12 @@ object FleetComparisonManager {
                     UnitFormatter.speed(r.maxSpeedKmh, isMetric),
                     TelemetrySanitizerService.formatDurationCompact(r.idleDurationMs),
                     TelemetrySanitizerService.formatDurationCompact(r.movingDurationMs),
-                    r.stopCount.toString(),
-                    r.speedingViolations.toString(),
+                    if (r.stopCount < 0) "—" else r.stopCount.toString(),
+                    if (r.speedingViolations < 0) "—" else r.speedingViolations.toString(),
                     String.format(java.util.Locale.US, "%.1f", r.fuelLiters),
                     TelemetrySanitizerService.formatDurationCompact(r.engineHoursMs)
                 ).joinToString(",") { field -> "\"${field.replace("\"", "\"\"")}\"" }
             )
-        }
-    }
-
-    /**
-     * Efficient speeding violation detection for fleet comparison.
-     * Uses queryEventsReport with type='alarm' instead of fetching, buffering, and parsing
-     * entire raw GPS routes per vehicle, avoiding heavy network payloads.
-     */
-    suspend fun querySpeedingViolationReport(
-        viewModel: TraccarViewModel,
-        deviceId: Long,
-        from: String,
-        to: String
-    ): Int {
-        val alarmEvents = viewModel.queryEventsReport(
-            deviceId = deviceId,
-            from = from,
-            to = to,
-            type = "alarm"
-        )
-        return alarmEvents.count { evt ->
-            val isAlarm = evt.type == "alarm"
-            val isOverspeed = evt.attributes["alarm"] == "overspeed" ||
-                    evt.attributes.containsKey("speed") ||
-                    evt.type.contains("speed", ignoreCase = true)
-            isAlarm && isOverspeed
         }
     }
 }

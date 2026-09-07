@@ -17,6 +17,8 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.*
@@ -1321,6 +1323,88 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
             toUtc = toUtc,
             stops = stops
         )
+    }
+
+    suspend fun queryFleetComparisonRowFast(
+        deviceId: Long,
+        periodType: com.example.data.model.PeriodType,
+        referenceDate: Date = Date()
+    ): com.example.data.model.VehicleComparisonRow {
+        val (fromUtc, toUtc) = com.example.util.ReportReconciliationManager.calculateUtcRangeForPeriod(
+            periodType = periodType,
+            referenceDate = referenceDate
+        )
+        val devName = devices.value.find { it.id == deviceId }?.name ?: "Device #$deviceId"
+
+        // ONE call. daily=false -> single aggregate row, no per-day synthesis.
+        val s = try {
+            repository.getSummaryReport(deviceId, fromUtc, toUtc, daily = false).firstOrNull()
+        } catch (_: Exception) {
+            null
+        }
+
+        return com.example.data.model.VehicleComparisonRow(
+            deviceId = deviceId,
+            deviceName = s?.deviceName?.ifEmpty { devName } ?: devName,
+            totalDistanceKm = (s?.distance ?: 0.0) / 1000.0,
+            avgSpeedKmh = s?.averageSpeedKmh ?: 0.0,
+            maxSpeedKmh = s?.maxSpeedKmh ?: 0.0,
+            fuelLiters = s?.spentFuel ?: 0.0,
+            engineHoursMs = s?.engineHours ?: 0L,
+            idleDurationMs = 0L,
+            movingDurationMs = s?.engineHours ?: 0L,
+            stopCount = -1,          // sentinel: "not loaded yet"
+            speedingViolations = -1  // sentinel: "not loaded yet"
+        )
+    }
+
+    // Called only when the user taps into a specific vehicle's row for detail
+    suspend fun queryFleetComparisonRowDetail(
+        deviceId: Long,
+        periodType: com.example.data.model.PeriodType,
+        referenceDate: Date = Date()
+    ): com.example.data.model.VehicleComparisonRow {
+        val (fromUtc, toUtc) = com.example.util.ReportReconciliationManager.calculateUtcRangeForPeriod(
+            periodType = periodType,
+            referenceDate = referenceDate
+        )
+        return coroutineScope {
+            val summaryDeferred = async(Dispatchers.IO) {
+                try { repository.getSummaryReport(deviceId, fromUtc, toUtc, daily = false) } catch (_: Exception) { emptyList() }
+            }
+            val stopsDeferred = async(Dispatchers.IO) {
+                try { repository.getStopsReport(deviceId, fromUtc, toUtc) } catch (_: Exception) { emptyList() }
+            }
+            val alarmsDeferred = async(Dispatchers.IO) {
+                try { repository.getEventsReport(deviceId, fromUtc, toUtc, type = "alarm") } catch (_: Exception) { emptyList() }
+            }
+
+            val s = summaryDeferred.await().firstOrNull()
+            val stops = stopsDeferred.await()
+            val alarms = alarmsDeferred.await()
+            val idleMs = stops.filter { it.wasIdling }.sumOf { it.duration }
+            val violations = alarms.count {
+                it.type == "alarm" && (
+                    it.attributes["alarm"] == "overspeed" ||
+                    it.attributes.containsKey("speed") ||
+                    it.type.contains("speed", ignoreCase = true)
+                )
+            }
+
+            com.example.data.model.VehicleComparisonRow(
+                deviceId = deviceId,
+                deviceName = s?.deviceName?.ifEmpty { null } ?: (devices.value.find { it.id == deviceId }?.name ?: "Device #$deviceId"),
+                totalDistanceKm = (s?.distance ?: 0.0) / 1000.0,
+                avgSpeedKmh = s?.averageSpeedKmh ?: 0.0,
+                maxSpeedKmh = s?.maxSpeedKmh ?: 0.0,
+                fuelLiters = s?.spentFuel ?: 0.0,
+                engineHoursMs = s?.engineHours ?: 0L,
+                idleDurationMs = idleMs,
+                movingDurationMs = maxOf(0L, (s?.engineHours ?: 0L) - idleMs),
+                stopCount = stops.size,
+                speedingViolations = violations
+            )
+        }
     }
 
     suspend fun querySpeedingViolationReport(
