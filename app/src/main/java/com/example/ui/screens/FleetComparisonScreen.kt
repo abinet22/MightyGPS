@@ -64,7 +64,7 @@ fun FleetComparisonScreen(
     var selectedDeviceIds by remember(devices) { mutableStateOf(devices.map { it.id }.toSet()) }
     var periodType by remember { mutableStateOf(PeriodType.WEEKLY) }
     var sortField by remember { mutableStateOf(ComparisonSortField.DISTANCE) }
-    var rows by remember { mutableStateOf<List<VehicleComparisonRow>>(emptyList()) }
+    val rows = remember { mutableStateListOf<VehicleComparisonRow>() }
     var isRunning by remember { mutableStateOf(false) }
     var completedCount by remember { mutableStateOf(0) }
     var viewMode by remember { mutableStateOf(0) } // 0: Live Telemetry Table, 1: Historical Comparison
@@ -77,18 +77,22 @@ fun FleetComparisonScreen(
         selectedDevices.count { it.status.equals("online", ignoreCase = true) }
     }
 
-    val aggregateDistanceKm = remember(rows, selectedDeviceIds) {
-        rows.filter { selectedDeviceIds.contains(it.deviceId) }.sumOf { it.totalDistanceKm }
+    val aggregateDistanceKm by remember(selectedDeviceIds) {
+        derivedStateOf {
+            rows.filter { selectedDeviceIds.contains(it.deviceId) }.sumOf { it.totalDistanceKm }
+        }
     }
 
-    val sortedRows = remember(rows, sortField) {
-        when (sortField) {
-            ComparisonSortField.DISTANCE -> rows.sortedByDescending { it.totalDistanceKm }
-            ComparisonSortField.AVG_SPEED -> rows.sortedByDescending { it.avgSpeedKmh }
-            ComparisonSortField.MAX_SPEED -> rows.sortedByDescending { it.maxSpeedKmh }
-            ComparisonSortField.VIOLATIONS -> rows.sortedByDescending { it.speedingViolations }
-            ComparisonSortField.FUEL -> rows.sortedByDescending { it.fuelLiters }
-            ComparisonSortField.IDLE -> rows.sortedByDescending { it.idleDurationMs }
+    val sortedRows by remember(sortField) {
+        derivedStateOf {
+            when (sortField) {
+                ComparisonSortField.DISTANCE -> rows.sortedByDescending { it.totalDistanceKm }
+                ComparisonSortField.AVG_SPEED -> rows.sortedByDescending { it.avgSpeedKmh }
+                ComparisonSortField.MAX_SPEED -> rows.sortedByDescending { it.maxSpeedKmh }
+                ComparisonSortField.VIOLATIONS -> rows.sortedByDescending { it.speedingViolations }
+                ComparisonSortField.FUEL -> rows.sortedByDescending { it.fuelLiters }
+                ComparisonSortField.IDLE -> rows.sortedByDescending { it.idleDurationMs }
+            }
         }
     }
 
@@ -97,13 +101,13 @@ fun FleetComparisonScreen(
             viewModel.triggerFeedback("Select at least one vehicle to compare")
             return
         }
-        rows = emptyList()
+        rows.clear()
         completedCount = 0
         isRunning = true
         scope.launch {
             FleetComparisonManager.generateStream(viewModel, selectedDeviceIds.toList(), periodType)
                 .collect { row ->
-                    rows = rows + row
+                    rows.add(row)
                     completedCount++
                 }
             isRunning = false

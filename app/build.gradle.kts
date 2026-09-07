@@ -14,8 +14,8 @@ android {
     applicationId = "com.aistudio.saasgpstracker.tzxuvy"
     minSdk = 24
     targetSdk = 36
-    versionCode = 43
-    versionName = "43.0"
+    versionCode = 45
+    versionName = "45.0"
 
     val mapsKey = (project.findProperty("GOOGLE_MAPS_API_KEY") as? String)
         ?: System.getenv("GOOGLE_MAPS_API_KEY")

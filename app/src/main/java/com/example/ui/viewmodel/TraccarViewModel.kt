@@ -482,7 +482,7 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
         _commandsLog.value = updated
     }
 
-    // ----------------- TRANSLATION DICTIONARY (English, Amharic, Spanish) -----------------
+    // ----------------- TRANSLATION DICTIONARY (English, Amharic, Afaan Oromoo) -----------------
     fun translate(key: String): String {
         val lang = appLanguage.value
         val dict = when(lang) {
@@ -1318,7 +1318,8 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
             deviceId = deviceId,
             deviceName = devName,
             fromUtc = fromUtc,
-            toUtc = toUtc
+            toUtc = toUtc,
+            stops = stops
         )
     }
 

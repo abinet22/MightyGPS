@@ -57,7 +57,8 @@ data class PeriodReport(
     val maxSpeedKnots: Double = 0.0,
     val weightedAverageSpeedKnots: Double = 0.0,
     val totalFuelLiters: Double = 0.0,
-    val totalEngineHoursMs: Long = 0
+    val totalEngineHoursMs: Long = 0,
+    val stops: List<ReportStop> = emptyList()
 ) {
     val totalDistanceKm: Double get() = totalDistanceMeters / 1000.0
     val totalDistanceMiles: Double get() = totalDistanceMeters / 1609.344

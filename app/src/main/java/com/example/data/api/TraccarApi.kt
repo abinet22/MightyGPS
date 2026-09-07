@@ -151,9 +151,9 @@ interface TraccarApi {
             
             val loggingInterceptor = HttpLoggingInterceptor().apply {
                 level = if (com.example.BuildConfig.DEBUG) {
-                    HttpLoggingInterceptor.Level.BODY
-                } else {
                     HttpLoggingInterceptor.Level.BASIC
+                } else {
+                    HttpLoggingInterceptor.Level.NONE
                 }
             }
 

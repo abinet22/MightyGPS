@@ -123,7 +123,8 @@ object ReportReconciliationManager {
         deviceName: String,
         fromUtc: String,
         toUtc: String,
-        localTimeZone: TimeZone = TimeZone.getDefault()
+        localTimeZone: TimeZone = TimeZone.getDefault(),
+        stops: List<com.example.data.model.ReportStop> = emptyList()
     ): PeriodReport {
         if (dailySummaries.isEmpty()) {
             return PeriodReport(
@@ -133,7 +134,8 @@ object ReportReconciliationManager {
                 fromUtc = fromUtc,
                 toUtc = toUtc,
                 localDateRangeLabel = formatLocalDisplayRange(fromUtc, toUtc, localTimeZone),
-                dailyBreakdown = emptyList()
+                dailyBreakdown = emptyList(),
+                stops = stops
             )
         }
 
@@ -192,7 +194,8 @@ object ReportReconciliationManager {
             maxSpeedKnots = maxSpeedKnots.coerceIn(0.0, 97.2),
             weightedAverageSpeedKnots = weightedAverageSpeedKnots,
             totalFuelLiters = totalFuelLiters,
-            totalEngineHoursMs = totalEngineHoursMs
+            totalEngineHoursMs = totalEngineHoursMs,
+            stops = stops
         )
     }
 
