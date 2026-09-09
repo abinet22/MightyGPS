@@ -1336,9 +1336,9 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
         )
         val devName = devices.value.find { it.id == deviceId }?.name ?: "Device #$deviceId"
 
-        // ONE call. daily=false -> single aggregate row, no per-day synthesis.
+        // ONE call. daily=false, allowRouteFallback=false -> fast aggregate row, never pulls route history.
         val s = try {
-            repository.getSummaryReport(deviceId, fromUtc, toUtc, daily = false).firstOrNull()
+            repository.getSummaryReport(deviceId, fromUtc, toUtc, daily = false, allowRouteFallback = false).firstOrNull()
         } catch (_: Exception) {
             null
         }
@@ -1356,6 +1356,55 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
             stopCount = -1,          // sentinel: "not loaded yet"
             speedingViolations = -1  // sentinel: "not loaded yet"
         )
+    }
+
+    /**
+     * Fetches summaries for an entire fleet or batch in a single HTTP request (/api/reports/summary?from=...&to=...&daily=false)
+     * without passing individual deviceId, returning a mapped list of VehicleComparisonRow.
+     */
+    suspend fun queryFleetComparisonRowsBatch(
+        deviceIds: List<Long>,
+        periodType: com.example.data.model.PeriodType,
+        referenceDate: Date = Date()
+    ): Map<Long, com.example.data.model.VehicleComparisonRow> {
+        val (fromUtc, toUtc) = com.example.util.ReportReconciliationManager.calculateUtcRangeForPeriod(
+            periodType = periodType,
+            referenceDate = referenceDate
+        )
+        // If single device, pass deviceId; if multiple, omit deviceId to get all devices in 1 HTTP call
+        val targetDeviceId = if (deviceIds.size == 1) deviceIds.first() else null
+
+        val summaries = try {
+            repository.getSummaryReport(
+                deviceId = targetDeviceId,
+                from = fromUtc,
+                to = toUtc,
+                daily = false,
+                allowRouteFallback = false
+            )
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val summaryMap = summaries.associateBy { it.deviceId }
+
+        return deviceIds.associateWith { devId ->
+            val devName = devices.value.find { it.id == devId }?.name ?: "Device #$devId"
+            val s = summaryMap[devId]
+            com.example.data.model.VehicleComparisonRow(
+                deviceId = devId,
+                deviceName = s?.deviceName?.ifEmpty { devName } ?: devName,
+                totalDistanceKm = (s?.distance ?: 0.0) / 1000.0,
+                avgSpeedKmh = s?.averageSpeedKmh ?: 0.0,
+                maxSpeedKmh = s?.maxSpeedKmh ?: 0.0,
+                fuelLiters = s?.spentFuel ?: 0.0,
+                engineHoursMs = s?.engineHours ?: 0L,
+                idleDurationMs = 0L,
+                movingDurationMs = s?.engineHours ?: 0L,
+                stopCount = -1,
+                speedingViolations = -1
+            )
+        }
     }
 
     // Called only when the user taps into a specific vehicle's row for detail

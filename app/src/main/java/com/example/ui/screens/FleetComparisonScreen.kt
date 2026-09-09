@@ -105,12 +105,18 @@ fun FleetComparisonScreen(
         completedCount = 0
         isRunning = true
         scope.launch {
-            FleetComparisonManager.generateStream(viewModel, selectedDeviceIds.toList(), periodType)
-                .collect { row ->
-                    rows.add(row)
-                    completedCount++
-                }
-            isRunning = false
+            try {
+                FleetComparisonManager.generateStream(viewModel, selectedDeviceIds.toList(), periodType)
+                    .collect { row ->
+                        rows.add(row)
+                        completedCount++
+                        if (completedCount >= selectedDeviceIds.size) {
+                            isRunning = false
+                        }
+                    }
+            } finally {
+                isRunning = false
+            }
         }
     }
 
@@ -647,12 +653,28 @@ fun FleetComparisonScreen(
                             if (isRunning) {
                                 CircularProgressIndicator(modifier = Modifier.size(16.dp), color = MC.TextPrimary, strokeWidth = 2.dp)
                                 Spacer(Modifier.width(8.dp))
-                                Text("Comparing... ($completedCount/${selectedDeviceIds.size})", color = MC.TextPrimary)
+                                Text("Comparing... ($completedCount/${selectedDeviceIds.size})", color = MC.TextPrimary, style = MaterialTheme.typography.labelSmall)
                             } else {
                                 Icon(Icons.Default.CompareArrows, contentDescription = null, tint = MC.TextPrimary, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Text("Calculate Aggregate Metrics", color = MC.TextPrimary, fontWeight = FontWeight.Bold)
                             }
+                        }
+                        if (isRunning) {
+                            Spacer(Modifier.height(8.dp))
+                            val progress = if (selectedDeviceIds.isNotEmpty()) completedCount.toFloat() / selectedDeviceIds.size.toFloat() else 0f
+                            LinearProgressIndicator(
+                                progress = { progress },
+                                modifier = Modifier.fillMaxWidth().height(4.dp),
+                                color = MC.AccentPrimary,
+                                trackColor = MC.Surface2,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Loaded $completedCount of ${selectedDeviceIds.size} vehicles...",
+                                color = MC.TextSecondary,
+                                style = MaterialTheme.typography.labelSmall
+                            )
                         }
                     }
                 }

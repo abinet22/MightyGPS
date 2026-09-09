@@ -8,6 +8,7 @@ import com.example.data.api.TraccarWebSocket
 import com.example.data.db.AppDatabase
 import com.example.data.db.CachedAlert
 import com.example.data.db.CachedDevice
+import com.example.data.db.CachedReportSummary
 import com.example.data.model.*
 import com.example.data.pref.SessionManager
 import kotlinx.coroutines.CoroutineScope
@@ -465,10 +466,41 @@ class TraccarRepository(private val context: Context) {
         deviceId: Long? = null,
         from: String,
         to: String,
-        daily: Boolean? = null
+        daily: Boolean? = null,
+        allowRouteFallback: Boolean = true
     ): List<ReportSummary> {
         val cacheKey = "${deviceId ?: "all"}:$from:$to:$daily"
         summaryCache.get(cacheKey)?.let { return it }
+
+        // Local persistent Room cache check:
+        // If daily != true and specific deviceId is provided, check if we have a cached summary in SQLite.
+        // For historical ranges (where 'to' timestamp is in the past), return immediately from Room cache.
+        val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+        val toDate = try { format.parse(to) } catch (_: Exception) { null }
+        val isHistorical = toDate != null && toDate.time < System.currentTimeMillis() - 60_000L
+
+        if (daily != true && deviceId != null) {
+            try {
+                val dbCached = database.reportSummaryDao().getSummary(deviceId, from, to)
+                if (dbCached != null) {
+                    val cachedSummary = ReportSummary(
+                        deviceId = dbCached.deviceId,
+                        deviceName = dbCached.deviceName,
+                        distance = dbCached.distance,
+                        averageSpeed = dbCached.averageSpeed,
+                        maxSpeed = dbCached.maxSpeed,
+                        spentFuel = dbCached.spentFuel,
+                        engineHours = dbCached.engineHours
+                    )
+                    summaryCache.put(cacheKey, listOf(cachedSummary))
+                    if (isHistorical || (System.currentTimeMillis() - dbCached.cachedAt < 300_000L)) {
+                        return listOf(cachedSummary)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Room cache read failed: ${e.message}")
+            }
+        }
 
         val result = if (isDemo()) {
             delay(400)
@@ -535,7 +567,7 @@ class TraccarRepository(private val context: Context) {
                 val results = api.getSummaryReport(deviceId = deviceId, from = from, to = to, daily = daily)
                 if (results.isNotEmpty()) {
                     results
-                } else if (deviceId != null) {
+                } else if (deviceId != null && allowRouteFallback) {
                     // Fallback calculate summary from route history
                     val route = getRouteHistory(deviceId, from, to)
                     if (route.isNotEmpty()) {
@@ -574,6 +606,30 @@ class TraccarRepository(private val context: Context) {
         }
         if (result.isNotEmpty()) {
             summaryCache.put(cacheKey, result)
+            // Persist to local database (Room) for offline and slow-network re-use
+            if (daily != true) {
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val entities = result.map { s ->
+                            CachedReportSummary(
+                                deviceId = s.deviceId,
+                                fromUtc = from,
+                                toUtc = to,
+                                deviceName = s.deviceName,
+                                distance = s.distance,
+                                averageSpeed = s.averageSpeed,
+                                maxSpeed = s.maxSpeed,
+                                spentFuel = s.spentFuel,
+                                engineHours = s.engineHours,
+                                isHistorical = isHistorical
+                            )
+                        }
+                        database.reportSummaryDao().insertSummaries(entities)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to persist report summary to Room: ${e.message}")
+                    }
+                }
+            }
         }
         return result
     }

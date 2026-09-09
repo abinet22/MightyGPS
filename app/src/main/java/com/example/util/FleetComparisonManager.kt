@@ -1,10 +1,12 @@
 package com.example.util
 
+import android.util.Log
 import com.example.data.model.PeriodType
 import com.example.data.model.VehicleComparisonRow
 import com.example.ui.viewmodel.TraccarViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
@@ -14,41 +16,109 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 object FleetComparisonManager {
 
-    private const val MAX_CONCURRENT_REQUESTS = 6
-    private const val PER_DEVICE_TIMEOUT_MS = 15_000L
+    private const val TAG = "FleetComparisonManager"
+    private const val REQUEST_TIMEOUT_MS = 6_000L // Reduced timeout (5-8s range) to prevent slow network hanging
+    private const val MAX_RETRIES = 1 // Tightened retry: max 1 fast retry
+    private const val RETRY_DELAY_MS = 300L
 
     /**
-     * Emits one VehicleComparisonRow per device as soon as its data resolves,
-     * instead of blocking the whole comparison on the slowest vehicle/request.
-     *
-     * Performance optimizations:
-     * 1. Ultra-fast single-call path: Invokes queryFleetComparisonRowFast which issues only 1
-     *    summary report call (daily=false) with no stops/alarms overhead.
-     * 2. Lazy Detail Loading: idle, stops, and speeding violations are deferred until tapped in UI.
-     * 3. withTimeoutOrNull per vehicle prevents slow or unreachable devices from starving semaphore permits.
+     * Executes the fleet comparison report pipeline with:
+     * 1. Multi-device batching: fetches summaries for the fleet in 1 single HTTP request via queryFleetComparisonRowsBatch.
+     * 2. Detailed Logcat timing: logs start time, end time, duration (ms), and success status for each device / batch.
+     * 3. Elimination of heavy route history fallback (allowRouteFallback = false).
+     * 4. Tightened timeout (6s) and maximum 1 fast retry.
+     * 5. Progressive emission of each VehicleComparisonRow as soon as resolved.
      */
     fun generateStream(
         viewModel: TraccarViewModel,
         deviceIds: List<Long>,
         periodType: PeriodType
     ): Flow<VehicleComparisonRow> = callbackFlow {
-        val semaphore = Semaphore(MAX_CONCURRENT_REQUESTS)
-        val jobs = deviceIds.map { devId ->
-            launch(Dispatchers.IO) {
-                semaphore.withPermit {
+        val streamStartTime = System.currentTimeMillis()
+        Log.d(TAG, "Starting fleet comparison stream for ${deviceIds.size} devices [Period: $periodType] at $streamStartTime")
+
+        val job = launch(Dispatchers.IO) {
+            // First, attempt single HTTP batch request to fetch all devices at once
+            var batchSuccess = false
+            var resultMap: Map<Long, VehicleComparisonRow> = emptyMap()
+            var attempt = 0
+
+            while (attempt <= MAX_RETRIES && !batchSuccess) {
+                val batchReqStart = System.currentTimeMillis()
+                Log.d(TAG, "Batch request attempt $attempt starting at $batchReqStart for devices: $deviceIds")
+                try {
+                    val batchResult = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                        viewModel.queryFleetComparisonRowsBatch(deviceIds, periodType)
+                    }
+                    val batchReqEnd = System.currentTimeMillis()
+                    val durationMs = batchReqEnd - batchReqStart
+
+                    if (batchResult != null && batchResult.isNotEmpty()) {
+                        Log.i(TAG, "Batch request SUCCEEDED in ${durationMs}ms with ${batchResult.size} records")
+                        resultMap = batchResult
+                        batchSuccess = true
+                    } else {
+                        Log.w(TAG, "Batch request returned empty or timed out in ${durationMs}ms (attempt $attempt)")
+                    }
+                } catch (e: Exception) {
+                    val batchReqEnd = System.currentTimeMillis()
+                    Log.e(TAG, "Batch request FAILED in ${batchReqEnd - batchReqStart}ms (attempt $attempt): ${e.message}")
+                }
+
+                if (!batchSuccess && attempt < MAX_RETRIES) {
+                    delay(RETRY_DELAY_MS)
+                }
+                attempt++
+            }
+
+            if (batchSuccess) {
+                // Emit all resolved rows from the single HTTP round-trip immediately
+                deviceIds.forEach { devId ->
                     val devName = viewModel.devices.value.find { it.id == devId }?.name ?: "Device #$devId"
-                    try {
-                        val row = withTimeoutOrNull(PER_DEVICE_TIMEOUT_MS) {
-                            viewModel.queryFleetComparisonRowFast(devId, periodType)
+                    val row = resultMap[devId] ?: VehicleComparisonRow(deviceId = devId, deviceName = devName)
+                    trySend(row)
+                }
+            } else {
+                Log.w(TAG, "Falling back to per-device individual queries with concurrency control")
+                val semaphore = Semaphore(2)
+                deviceIds.forEach { devId ->
+                    semaphore.withPermit {
+                        val devName = viewModel.devices.value.find { it.id == devId }?.name ?: "Device #$devId"
+                        val devStart = System.currentTimeMillis()
+                        Log.d(TAG, "[Device #$devId ($devName)] Request started at $devStart")
+
+                        var row: VehicleComparisonRow? = null
+                        var devAttempt = 0
+                        while (devAttempt <= MAX_RETRIES && row == null) {
+                            try {
+                                row = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                                    viewModel.queryFleetComparisonRowFast(devId, periodType)
+                                }
+                            } catch (e: Exception) {
+                                Log.w(TAG, "[Device #$devId] Error on attempt $devAttempt: ${e.message}")
+                                row = null
+                            }
+                            if (row == null && devAttempt < MAX_RETRIES) {
+                                delay(RETRY_DELAY_MS)
+                            }
+                            devAttempt++
                         }
+
+                        val devEnd = System.currentTimeMillis()
+                        val devDurationMs = devEnd - devStart
+                        val isSuccess = row != null && !row.failed
+                        Log.i(TAG, "[Device #$devId ($devName)] Finished in ${devDurationMs}ms (Success: $isSuccess, Attempts: $devAttempt)")
+
                         trySend(row ?: VehicleComparisonRow(deviceId = devId, deviceName = devName, failed = true))
-                    } catch (e: Exception) {
-                        trySend(VehicleComparisonRow(deviceId = devId, deviceName = devName, failed = true))
                     }
                 }
             }
+
+            val totalDurationMs = System.currentTimeMillis() - streamStartTime
+            Log.i(TAG, "Fleet comparison stream completed in ${totalDurationMs}ms for ${deviceIds.size} vehicles")
         }
-        awaitClose { jobs.forEach { it.cancel() } }
+
+        awaitClose { job.cancel() }
     }
 
     fun buildCsv(rows: List<VehicleComparisonRow>, isMetric: Boolean): String = buildString {
