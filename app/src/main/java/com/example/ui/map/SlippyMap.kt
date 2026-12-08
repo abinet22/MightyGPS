@@ -950,7 +950,7 @@ fun SlippyMap(
                     directionalPoints.forEach { (latLng, course, crumbIdx) ->
                         val isPassed = playbackStepIndex >= crumbIdx
                         MarkerComposable(
-                            keys = arrayOf(crumbIdx, isPassed),
+                            keys = arrayOf<Any>(crumbIdx, isPassed),
                             state = rememberMarkerState(key = "arrow_$crumbIdx", position = latLng),
                             zIndex = 5f
                         ) {
@@ -979,7 +979,7 @@ fun SlippyMap(
                     }
 
                     MarkerComposable(
-                        keys = arrayOf(startPos.latitude, startPos.longitude, startTimeFormatted ?: ""),
+                        keys = arrayOf<Any>(startPos.latitude, startPos.longitude, startTimeFormatted ?: ""),
                         state = rememberMarkerState(key = "route_start", position = startPos),
                         title = "Route Start",
                         zIndex = 20f
@@ -1021,7 +1021,7 @@ fun SlippyMap(
                         }
 
                         MarkerComposable(
-                            keys = arrayOf(endPos.latitude, endPos.longitude, endTimeFormatted ?: ""),
+                            keys = arrayOf<Any>(endPos.latitude, endPos.longitude, endTimeFormatted ?: ""),
                             state = rememberMarkerState(key = "route_end", position = endPos),
                             title = "Route Finish",
                             zIndex = 20f
@@ -1078,7 +1078,7 @@ fun SlippyMap(
                                 if (local != "N/A" && local.length >= 5) local.substring(0, 5) else null
                             } ?: "Stop"
                             MarkerComposable(
-                                keys = arrayOf(idx, isVisited, stopTime),
+                                keys = arrayOf<Any>(idx, isVisited, stopTime),
                                 state = rememberMarkerState(key = "stop_evt_$idx", position = LatLng(pos.latitude, pos.longitude)),
                                 zIndex = 8f
                             ) {
@@ -1126,7 +1126,7 @@ fun SlippyMap(
                             }
 
                             MarkerComposable(
-                                keys = arrayOf(playbackStepIndex, quantizedCourse, speedInt, tStr ?: "", markerIconStyle),
+                                keys = arrayOf<Any>(playbackStepIndex, quantizedCourse, speedInt, tStr ?: "", markerIconStyle),
                                 state = activeMarkerState,
                                 zIndex = 120f
                             ) {
