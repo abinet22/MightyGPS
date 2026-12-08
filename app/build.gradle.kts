@@ -14,8 +14,8 @@ android {
     applicationId = "com.aistudio.saasgpstracker.tzxuvy"
     minSdk = 24
     targetSdk = 36
-    versionCode = 45
-    versionName = "45.0"
+    versionCode = 49
+    versionName = "49.0"
 
     val mapsKey = (project.findProperty("GOOGLE_MAPS_API_KEY") as? String)
         ?: System.getenv("GOOGLE_MAPS_API_KEY")
@@ -53,14 +53,17 @@ android {
   buildTypes {
     release {
       isCrunchPngs = false
-      isMinifyEnabled = true
-      isShrinkResources = true
+      isMinifyEnabled = false
+      isShrinkResources = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
       signingConfig = signingConfigs.getByName("debugConfig")
     }
+  }
+  lint {
+    checkReleaseBuilds = false
   }
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_11

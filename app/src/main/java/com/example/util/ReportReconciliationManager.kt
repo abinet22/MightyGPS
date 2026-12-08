@@ -50,8 +50,19 @@ object ReportReconciliationManager {
     fun calculateUtcRangeForPeriod(
         periodType: PeriodType,
         referenceDate: Date = Date(),
-        localTimeZone: TimeZone = TimeZone.getDefault()
+        localTimeZone: TimeZone = TimeZone.getDefault(),
+        customFromDate: Date? = null,
+        customToDate: Date? = null
     ): Pair<String, String> {
+        if (periodType == PeriodType.CUSTOM && customFromDate != null && customToDate != null) {
+            val (safeFrom, safeTo) = if (customFromDate.time <= customToDate.time) {
+                customFromDate to customToDate
+            } else {
+                customToDate to customFromDate
+            }
+            return Pair(formatUtcIso8601(safeFrom), formatUtcIso8601(safeTo))
+        }
+
         val calendar = Calendar.getInstance(localTimeZone)
         calendar.time = referenceDate
 
@@ -84,13 +95,22 @@ object ReportReconciliationManager {
                 fromCalendar.add(Calendar.DAY_OF_YEAR, -29)
             }
             PeriodType.CUSTOM -> {
-                // Default 24h
+                // Default past 24h when explicit custom dates are not provided
+                fromCalendar.timeInMillis = referenceDate.time - 24L * 3600L * 1000L
+                toCalendar.timeInMillis = referenceDate.time
             }
         }
 
         val fromUtc = formatUtcIso8601(fromCalendar.time)
         val toUtc = formatUtcIso8601(toCalendar.time)
         return Pair(fromUtc, toUtc)
+    }
+
+    fun calculateCustomDaySpan(fromUtc: String, toUtc: String): Int {
+        val fromDate = parseUtcIso8601(fromUtc) ?: return 1
+        val toDate = parseUtcIso8601(toUtc) ?: return 1
+        val diffMs = (toDate.time - fromDate.time).coerceAtLeast(0L)
+        return (((diffMs + 86_399_999L) / 86_400_000L).toInt()).coerceIn(1, 90)
     }
 
     fun formatLocalDisplayRange(

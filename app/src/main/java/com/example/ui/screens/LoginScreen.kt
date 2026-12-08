@@ -8,6 +8,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -20,9 +22,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
@@ -32,6 +37,8 @@ import com.example.R
 import com.example.ui.theme.MC
 import com.example.ui.viewmodel.AuthUIState
 import com.example.ui.viewmodel.TraccarViewModel
+
+private const val FIXED_SERVER_URL = "http://196.189.119.67:8082/"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -45,7 +52,6 @@ fun LoginScreen(
     val keyboardController = LocalSoftwareKeyboardController.current
 
     // Input States
-    val serverUrl = "http://mighty-gps.pro.et/"
     var email by remember { mutableStateOf(viewModel.sessionManager.email) }
     var password by remember { mutableStateOf(viewModel.sessionManager.password) }
     var isPasswordVisible by remember { mutableStateOf(false) }
@@ -143,7 +149,7 @@ fun LoginScreen(
                         .padding(bottom = 16.dp)
                 ) {
                     Row(
-                        modifier = Modifier.padding(12.dp),
+                        modifier = Modifier.padding(14.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Icon(
@@ -164,11 +170,18 @@ fun LoginScreen(
             // Input: Email Address (or raw user name)
             OutlinedTextField(
                 value = email,
-                onValueChange = { email = it },
+                onValueChange = {
+                    email = it
+                    viewModel.clearAuthError()
+                },
                 label = { Text("Enterprise Email ID") },
                 leadingIcon = {
                     Icon(Icons.Default.Email, contentDescription = "Registered email", tint = MC.AccentPrimary)
                 },
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Email,
+                    imeAction = ImeAction.Next
+                ),
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = MC.TextPrimary,
@@ -181,12 +194,16 @@ fun LoginScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 16.dp)
+                    .testTag("login_email_input")
             )
 
             // Input: Password
             OutlinedTextField(
                 value = password,
-                onValueChange = { password = it },
+                onValueChange = {
+                    password = it
+                    viewModel.clearAuthError()
+                },
                 label = { Text("Access Password") },
                 leadingIcon = {
                     Icon(Icons.Default.Lock, contentDescription = "Password token", tint = MC.AccentPrimary)
@@ -201,6 +218,16 @@ fun LoginScreen(
                     }
                 },
                 visualTransformation = if (isPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    imeAction = ImeAction.Done
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        keyboardController?.hide()
+                        viewModel.submitLogin(FIXED_SERVER_URL, email.trim(), password)
+                    }
+                ),
                 singleLine = true,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = MC.TextPrimary,
@@ -213,13 +240,14 @@ fun LoginScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 24.dp)
+                    .testTag("login_password_input")
             )
 
             // Button: Trigger Authentication query
             Button(
                 onClick = {
                     keyboardController?.hide()
-                    viewModel.submitLogin(serverUrl, email, password)
+                    viewModel.submitLogin(FIXED_SERVER_URL, email.trim(), password)
                 },
                 enabled = authState != AuthUIState.Loading,
                 shape = MaterialTheme.shapes.medium,
@@ -230,6 +258,7 @@ fun LoginScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(50.dp)
+                    .testTag("login_submit_button")
             ) {
                 if (authState == AuthUIState.Loading) {
                     CircularProgressIndicator(
@@ -250,32 +279,11 @@ fun LoginScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
-
-            // Diagnostic & Error Logs viewer button
-            TextButton(
-                onClick = {
-                    val intent = android.content.Intent(context, com.example.ui.CrashReportActivity::class.java).apply {
-                        putExtra(com.example.ui.CrashReportActivity.EXTRA_CRASH_LOG, com.example.util.CrashLogger.getSavedCrashLog(context) ?: com.example.util.CrashLogger.getLiveDiagnostics(context))
-                    }
-                    context.startActivity(intent)
-                },
-                colors = ButtonDefaults.textButtonColors(contentColor = MC.AccentPrimary)
-            ) {
-                Icon(Icons.Default.BugReport, contentDescription = "Diagnostics", modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "View App Logs & Error Diagnostics",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
+            Spacer(modifier = Modifier.height(24.dp))
 
             // Informative Footnotes
             Text(
-                text = "Secure Connection Ensured via TLS Standard Proxy",
+                text = "Connected to MightyGPS Enterprise Gateway",
                 color = MC.TextTertiary,
                 style = MaterialTheme.typography.labelSmall,
                 textAlign = TextAlign.Center

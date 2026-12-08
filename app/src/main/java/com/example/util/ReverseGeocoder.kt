@@ -101,21 +101,55 @@ object ReverseGeocoder {
         return resolved
     }
 
-    suspend fun enhanceTrips(context: Context, trips: List<ReportTrip>): List<ReportTrip> {
+    private fun fastFallbackAddress(latitude: Double, longitude: Double): String {
+        if (latitude == 0.0 && longitude == 0.0) return "Unknown Staging Location"
+        val cacheKey = String.format(Locale.US, "%.4f,%.4f", latitude, longitude)
+        addressCache.get(cacheKey)?.let { return it }
+
+        for (lm in knownLandmarks) {
+            val dLat = abs(lm.first - latitude)
+            val dLon = abs(lm.second - longitude)
+            if (dLat < 0.015 && dLon < 0.015) {
+                return lm.third
+            }
+        }
+        val latDir = if (latitude >= 0) "N" else "S"
+        val lonDir = if (longitude >= 0) "E" else "W"
+        return String.format(
+            Locale.US,
+            "Transit Waypoint (%.3f°%s, %.3f°%s)",
+            abs(latitude), latDir, abs(longitude), lonDir
+        )
+    }
+
+    suspend fun enhanceTrips(
+        context: Context,
+        trips: List<ReportTrip>,
+        maxLiveLookups: Int = 20
+    ): List<ReportTrip> {
         return withContext(Dispatchers.IO) {
-            trips.map { trip ->
+            trips.mapIndexed { index, trip ->
                 async {
+                    val allowLiveLookup = index < maxLiveLookups
                     var startAddr = trip.startAddress
                     if (startAddr.isNullOrBlank() || startAddr == "Origin" || startAddr == "N/A") {
                         if (trip.startLat != 0.0 || trip.startLon != 0.0) {
-                            startAddr = getAddress(context, trip.startLat, trip.startLon)
+                            startAddr = if (allowLiveLookup) {
+                                getAddress(context, trip.startLat, trip.startLon)
+                            } else {
+                                fastFallbackAddress(trip.startLat, trip.startLon)
+                            }
                         }
                     }
 
                     var endAddr = trip.endAddress
                     if (endAddr.isNullOrBlank() || endAddr == "Destination" || endAddr == "N/A") {
                         if (trip.endLat != 0.0 || trip.endLon != 0.0) {
-                            endAddr = getAddress(context, trip.endLat, trip.endLon)
+                            endAddr = if (allowLiveLookup) {
+                                getAddress(context, trip.endLat, trip.endLon)
+                            } else {
+                                fastFallbackAddress(trip.endLat, trip.endLon)
+                            }
                         }
                     }
 
@@ -128,14 +162,23 @@ object ReverseGeocoder {
         }
     }
 
-    suspend fun enhanceStops(context: Context, stops: List<ReportStop>): List<ReportStop> {
+    suspend fun enhanceStops(
+        context: Context,
+        stops: List<ReportStop>,
+        maxLiveLookups: Int = 20
+    ): List<ReportStop> {
         return withContext(Dispatchers.IO) {
-            stops.map { stop ->
+            stops.mapIndexed { index, stop ->
                 async {
+                    val allowLiveLookup = index < maxLiveLookups
                     var addr = stop.address
                     if (addr.isNullOrBlank() || addr == "Staging Facility" || addr == "N/A") {
                         if (stop.latitude != 0.0 || stop.longitude != 0.0) {
-                            addr = getAddress(context, stop.latitude, stop.longitude)
+                            addr = if (allowLiveLookup) {
+                                getAddress(context, stop.latitude, stop.longitude)
+                            } else {
+                                fastFallbackAddress(stop.latitude, stop.longitude)
+                            }
                         }
                     }
 

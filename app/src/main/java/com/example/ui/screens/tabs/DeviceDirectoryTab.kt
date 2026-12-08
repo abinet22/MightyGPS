@@ -41,7 +41,8 @@ fun DeviceDirectoryTab(
     onSelectReportDevice: (Device?) -> Unit,
     onViewOnMap: (Long) -> Unit,
     onViewPlayback: (Long) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onViewCustomPlayback: ((Long, Long, Long) -> Unit)? = null
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var selectedCategoryFilter by remember { mutableStateOf("All") }
@@ -66,13 +67,16 @@ fun DeviceDirectoryTab(
                 onViewPlayback = {
                     onViewPlayback(activeReportDev.id)
                 },
+                onViewCustomPlayback = onViewCustomPlayback?.let { callback ->
+                    { startMs, endMs -> callback(activeReportDev.id, startMs, endMs) }
+                },
                 appLanguage = viewModel.appLanguage.value
             )
         } else {
             Column(
                 modifier = Modifier.fillMaxSize()
             ) {
-                // Status Scorecards list
+                // Status Scorecards list with Real-Time Telemetry Metrics
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -80,12 +84,16 @@ fun DeviceDirectoryTab(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     val total = devices.size
-                    val online = devices.count { it.status == "online" }
-                    val offline = devices.count { it.status == "offline" }
+                    val movingCount = devices.count { (realtimePositions[it.id]?.speedKmh ?: 0.0) > 1.0 }
+                    val ignitionOnCount = devices.count { dev ->
+                        val pos = realtimePositions[dev.id]
+                        val rawIg = pos?.attributes?.get("ignition") ?: dev.attributes["ignition"]
+                        rawIg == true || (rawIg as? Number)?.toInt() == 1 || rawIg == "true" || rawIg == "1"
+                    }
 
-                    TrackScorecard(title = "Total Active", count = total.toString(), color = MC.AccentPrimary, modifier = Modifier.weight(1f))
-                    TrackScorecard(title = "Moving/Online", count = online.toString(), color = MC.StatusOnline, modifier = Modifier.weight(1f))
-                    TrackScorecard(title = "Parked/Offline", count = offline.toString(), color = MC.StatusOffline, modifier = Modifier.weight(1f))
+                    TrackScorecard(title = "Fleet Total", count = total.toString(), color = MC.AccentPrimary, modifier = Modifier.weight(1f))
+                    TrackScorecard(title = "Ignition ON", count = ignitionOnCount.toString(), color = MC.StatusOnline, modifier = Modifier.weight(1f))
+                    TrackScorecard(title = "In Transit", count = movingCount.toString(), color = MC.AccentSecondary, modifier = Modifier.weight(1f))
                 }
 
                 // Searchable Filter Bar at the top of vehicle list
@@ -259,8 +267,9 @@ fun DeviceDirectoryTab(
                                 val position = realtimePositions[device.id]
                                 DeviceRow(
                                     device = device,
-                                    isAdmin = viewModel.sessionManager.isAdmin,
                                     position = position,
+                                    unitSystem = viewModel.sessionManager.unitSystem,
+                                    isAdmin = viewModel.sessionManager.isAdmin,
                                     onSelect = {
                                         onSelectReportDevice(device)
                                     },

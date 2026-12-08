@@ -18,7 +18,7 @@ class TraccarAuthenticator(
 
         val email = sessionManager.email
         val password = sessionManager.password
-        if (email.isBlank() || password.isBlank()) return null
+        if (email.isBlank() || password.isEmpty()) return null
 
         val refreshed = kotlinx.coroutines.runBlocking {
             try {
@@ -30,7 +30,7 @@ class TraccarAuthenticator(
         if (!refreshed) return null
 
         return response.request.newBuilder()
-            .header("Authorization", Credentials.basic(email, password))
+            .header("Authorization", Credentials.basic(email, password, java.nio.charset.StandardCharsets.UTF_8))
             .build()
     }
 

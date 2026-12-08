@@ -75,6 +75,19 @@ object GeofenceUtils {
     }
 
     /**
+     * Calculates the initial bearing (forward azimuth) from point 1 to point 2 in degrees (0..360).
+     */
+    fun calculateBearing(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val dLon = Math.toRadians(lon2 - lon1)
+        val lat1Rad = Math.toRadians(lat1)
+        val lat2Rad = Math.toRadians(lat2)
+        val y = sin(dLon) * cos(lat2Rad)
+        val x = cos(lat1Rad) * sin(lat2Rad) - sin(lat1Rad) * cos(lat2Rad) * cos(dLon)
+        val brng = Math.toDegrees(atan2(y, x))
+        return (brng + 360.0) % 360.0
+    }
+
+    /**
      * Determines whether a given lat/lng position is inside a custom geofence.
      */
     fun isPositionInsideGeofence(

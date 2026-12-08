@@ -36,13 +36,6 @@
             </intent-filter>
         </activity>
 
-        <activity
-            android:name=".ui.CrashReportActivity"
-            android:exported="false"
-            android:label="Error Diagnostics"
-            android:process=":crash_handler"
-            android:theme="@style/Theme.MyApplication" />
-
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.provider"

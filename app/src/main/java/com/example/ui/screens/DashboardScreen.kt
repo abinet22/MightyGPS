@@ -75,6 +75,9 @@ import com.example.util.RouteSegment
 import com.example.util.generatePdfReport
 import com.example.util.segmentRoute
 import com.example.util.sharePdfReport
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -148,6 +151,7 @@ fun DashboardScreen(
     var persistentMapCenterLng by remember { mutableStateOf(38.7405) }
     var persistentMapZoom by remember { mutableStateOf(6.0f) } // Default to Ethiopia broad zoom
     var mapRecenterTrigger by remember { mutableStateOf(0) }
+    var deviceFocusTrigger by remember { mutableStateOf(0) }
     
     // Playback Controller factors
     var isPlaybackActive by remember { mutableStateOf(false) }
@@ -179,11 +183,34 @@ fun DashboardScreen(
     var activeGeofenceAlerts by remember { mutableStateOf(emptyList<GeofenceAlert>()) }
     var geofenceAlertHistory by remember { mutableStateOf(emptyList<GeofenceAlert>()) }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    viewModel.setLiveForegroundActive(true)
+                    viewModel.syncLiveNow()
+                }
+                Lifecycle.Event.ON_PAUSE -> {
+                    viewModel.setLiveForegroundActive(false)
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     var lastCenteredDeviceId by remember { mutableStateOf<Long?>(null) }
+    var lastFollowedCoords by remember { mutableStateOf<Pair<Double, Double>?>(null) }
     var showDeviceDetailSheet by remember { mutableStateOf(false) }
     var isDeviceDrawerOpen by remember { mutableStateOf(false) }
     var drawerSearchQuery by remember { mutableStateOf("") }
     var drawerFilterStatus by remember { mutableStateOf("ALL") }
+    var pendingCustomPlayback by remember { mutableStateOf<Triple<Long, Long, Long>?>(null) }
+    var isMapPlaybackPanelOpen by remember { mutableStateOf(false) }
 
     LaunchedEffect(selectedDeviceId) {
         // Reset playback controls ONLY when selected device actually changes
@@ -194,34 +221,71 @@ fun DashboardScreen(
         animatedPlaybackLat = null
         animatedPlaybackLng = null
         animatedPlaybackCourse = null
-        viewModel.clearRouteHistory()
+        if (pendingCustomPlayback?.first != selectedDeviceId) {
+            isMapPlaybackPanelOpen = false
+            viewModel.clearRouteHistory()
+        }
     }
 
-    LaunchedEffect(selectedDeviceId, realtimePositions, cachedDevices) {
-        if (selectedDeviceId == null) {
+    val selectedTargetCoords = remember(selectedDeviceId, realtimePositions, cachedDevices) {
+        val id = selectedDeviceId ?: return@remember null
+        val lat = realtimePositions[id]?.latitude ?: cachedDevices.find { it.id == id }?.latitude
+        val lng = realtimePositions[id]?.longitude ?: cachedDevices.find { it.id == id }?.longitude
+        if (lat != null && lng != null && lat != 0.0 && lng != 0.0) Pair(lat, lng) else null
+    }
+
+    LaunchedEffect(selectedDeviceId, selectedTargetCoords, isCameraFollowLocked, routeHistory, isMapPlaybackPanelOpen) {
+        if (routeHistory.isNotEmpty() || isMapPlaybackPanelOpen) return@LaunchedEffect
+        val id = selectedDeviceId
+        if (id == null) {
             lastCenteredDeviceId = null
-            persistentMapCenterLat = 8.7832
-            persistentMapCenterLng = 38.7405
-            persistentMapZoom = 6.0f // Reset camera to broad Ethiopia view when no device is selected
+            lastFollowedCoords = null
         } else {
-            val id = selectedDeviceId!!
-            val lat = realtimePositions[id]?.latitude ?: cachedDevices.find { it.id == id }?.latitude
-            val lng = realtimePositions[id]?.longitude ?: cachedDevices.find { it.id == id }?.longitude
-            if (lat != null && lng != null && lat != 0.0 && lng != 0.0) {
-                if (id != lastCenteredDeviceId || (persistentMapCenterLat == 8.7832 && persistentMapCenterLng == 38.7405)) {
-                    persistentMapCenterLat = lat
-                    persistentMapCenterLng = lng
-                    persistentMapZoom = 18.0f // Enhanced close-up tracking zoom level when device is selected
-                    lastCenteredDeviceId = id
-                    isCameraFollowLocked = true // Turn camera lock back on when selecting a new device
-                    mapRecenterTrigger++
-                } else if (isCameraFollowLocked) {
-                    persistentMapCenterLat = lat
-                    persistentMapCenterLng = lng
-                    mapRecenterTrigger++
-                }
+            val coords = selectedTargetCoords ?: return@LaunchedEffect
+            val (lat, lng) = coords
+            if (id != lastCenteredDeviceId || (persistentMapCenterLat == 8.7832 && persistentMapCenterLng == 38.7405)) {
+                persistentMapCenterLat = lat
+                persistentMapCenterLng = lng
+                persistentMapZoom = 18.8f // High close-up zoom level when a device is selected
+                lastCenteredDeviceId = id
+                lastFollowedCoords = coords
+                isCameraFollowLocked = true
+                mapRecenterTrigger++
+                deviceFocusTrigger++
+            } else if (isCameraFollowLocked && coords != lastFollowedCoords) {
+                persistentMapCenterLat = lat
+                persistentMapCenterLng = lng
+                lastFollowedCoords = coords
+                mapRecenterTrigger++
             }
         }
+    }
+
+    fun focusDeviceOnMap(
+        devId: Long,
+        explicitLat: Double? = null,
+        explicitLng: Double? = null
+    ) {
+        val lat = explicitLat?.takeIf { it != 0.0 }
+            ?: realtimePositions[devId]?.latitude?.takeIf { it != 0.0 }
+            ?: cachedDevices.find { it.id == devId }?.latitude?.takeIf { it != 0.0 }
+        val lng = explicitLng?.takeIf { it != 0.0 }
+            ?: realtimePositions[devId]?.longitude?.takeIf { it != 0.0 }
+            ?: cachedDevices.find { it.id == devId }?.longitude?.takeIf { it != 0.0 }
+
+        lastCenteredDeviceId = devId
+        lastFollowedCoords = if (lat != null && lng != null) Pair(lat, lng) else null
+        isCameraFollowLocked = true
+        if (lat != null && lng != null) {
+            persistentMapCenterLat = lat
+            persistentMapCenterLng = lng
+            persistentMapZoom = 18.8f
+        } else {
+            viewModel.syncLiveNow()
+        }
+        viewModel.selectDevice(devId)
+        mapRecenterTrigger++
+        deviceFocusTrigger++
     }
 
     val resetMapState = remember {
@@ -237,6 +301,7 @@ fun DashboardScreen(
             animatedPlaybackLng = null
             animatedPlaybackCourse = null
             isCameraFollowLocked = true
+            isMapPlaybackPanelOpen = false
             
             // Clear pending requests to prevent race conditions
             viewModel.abortController.abortAll()
@@ -249,20 +314,36 @@ fun DashboardScreen(
         }
     }
 
-    LaunchedEffect(playbackRangeMode) {
-        viewModel.abortController.abort("playback_history")
+    LaunchedEffect(pendingCustomPlayback) {
+        val req = pendingCustomPlayback ?: return@LaunchedEffect
+        val (devId, startMs, endMs) = req
+        playbackRangeMode = "Custom"
+        customStartCalendar = java.util.Calendar.getInstance().apply { timeInMillis = startMs }
+        customEndCalendar = java.util.Calendar.getInstance().apply { timeInMillis = endMs }
+        isPlaybackActive = false
+        playbackStepIndex = 0
+        playbackSpeedMultiplier = 1
+        playbackLoop = false
+        animatedPlaybackLat = null
+        animatedPlaybackLng = null
+        animatedPlaybackCourse = null
+        viewModel.loadPlaybackHistoryRange(devId, java.util.Date(startMs), java.util.Date(endMs))
+        pendingCustomPlayback = null
     }
-
-
 
     LaunchedEffect(routeHistory) {
         if (routeHistory.isNotEmpty()) {
+            playbackStepIndex = 0
+            val firstPos = routeHistory.first()
+            animatedPlaybackLat = firstPos.latitude
+            animatedPlaybackLng = firstPos.longitude
+            animatedPlaybackCourse = firstPos.course.toFloat()
+            isCameraFollowLocked = false
             val fitResult = com.example.ui.map.calculatePositionBoundsFit(routeHistory)
             if (fitResult != null) {
                 persistentMapCenterLat = fitResult.first
                 persistentMapCenterLng = fitResult.second
                 persistentMapZoom = fitResult.third
-                mapRecenterTrigger++
             }
         }
     }
@@ -315,16 +396,54 @@ fun DashboardScreen(
         }
     }
 
-    // Auto increment step when historical playback is active
+    // Auto increment step with smooth sub-frame interpolation when historical playback is active
     LaunchedEffect(isPlaybackActive, playbackStepIndex, routeHistory, playbackSpeedMultiplier, playbackLoop) {
         if (isPlaybackActive && routeHistory.isNotEmpty()) {
-            if (playbackStepIndex < routeHistory.size - 1) {
-                val d = (800 / playbackSpeedMultiplier).coerceAtLeast(100).toLong()
-                kotlinx.coroutines.delay(d)
-                playbackStepIndex++
-            } else {
+            val fromPos = routeHistory.getOrNull(playbackStepIndex)
+            val remaining = (routeHistory.size - 1) - playbackStepIndex
+            val stepAdvance = when {
+                playbackSpeedMultiplier >= 50 -> minOf(4, remaining)
+                playbackSpeedMultiplier >= 20 -> minOf(2, remaining)
+                else -> 1
+            }.coerceAtLeast(1)
+            val toPos = routeHistory.getOrNull(playbackStepIndex + stepAdvance)
+            val stepDuration = (750 / playbackSpeedMultiplier).coerceIn(50, 900)
+
+            if (fromPos != null && toPos != null && playbackStepIndex < routeHistory.size - 1) {
+                val distMeters = com.example.util.GeofenceUtils.calculateDistanceMeters(
+                    fromPos.latitude, fromPos.longitude, toPos.latitude, toPos.longitude
+                )
+                val bearing = if (distMeters >= 0.5) {
+                    com.example.util.GeofenceUtils.calculateBearing(
+                        fromPos.latitude, fromPos.longitude, toPos.latitude, toPos.longitude
+                    ).toFloat()
+                } else {
+                    toPos.course.toFloat().takeIf { it > 0f }
+                        ?: fromPos.course.toFloat().takeIf { it > 0f }
+                        ?: animatedPlaybackCourse
+                        ?: 0f
+                }
+
+                if (distMeters < 1.5 && toPos.speedKmh < 1.5) {
+                    animatedPlaybackLat = toPos.latitude
+                    animatedPlaybackLng = toPos.longitude
+                    animatedPlaybackCourse = bearing
+                    kotlinx.coroutines.delay(45L)
+                } else {
+                    val frames = (stepDuration / 28).coerceIn(2, 14)
+                    val frameDelay = (stepDuration.toLong() / frames).coerceAtLeast(16L)
+                    for (f in 1..frames) {
+                        val progress = f.toFloat() / frames
+                        animatedPlaybackLat = fromPos.latitude + (toPos.latitude - fromPos.latitude) * progress
+                        animatedPlaybackLng = fromPos.longitude + (toPos.longitude - fromPos.longitude) * progress
+                        animatedPlaybackCourse = bearing
+                        kotlinx.coroutines.delay(frameDelay)
+                    }
+                }
+                playbackStepIndex = (playbackStepIndex + stepAdvance).coerceAtMost(routeHistory.size - 1)
+            } else if (playbackStepIndex >= routeHistory.size - 1) {
                 if (playbackLoop) {
-                    kotlinx.coroutines.delay((800 / playbackSpeedMultiplier).coerceAtLeast(100).toLong())
+                    kotlinx.coroutines.delay(stepDuration.toLong())
                     playbackStepIndex = 0
                 } else {
                     isPlaybackActive = false
@@ -762,12 +881,17 @@ fun DashboardScreen(
                             selectedReportDevice = selectedReportDevice,
                             onSelectReportDevice = { selectedReportDevice = it },
                             onViewOnMap = { devId ->
-                                lastCenteredDeviceId = null
-                                viewModel.selectDevice(devId)
+                                focusDeviceOnMap(devId)
                                 currentTab = 1
                             },
                             onViewPlayback = { devId ->
                                 lastCenteredDeviceId = null
+                                viewModel.selectDevice(devId)
+                                currentTab = 2
+                            },
+                            onViewCustomPlayback = { devId, startMs, endMs ->
+                                lastCenteredDeviceId = null
+                                pendingCustomPlayback = Triple(devId, startMs, endMs)
                                 viewModel.selectDevice(devId)
                                 currentTab = 2
                             }
@@ -786,16 +910,18 @@ fun DashboardScreen(
                                     viewModel.selectDevice(null)
                                     showDeviceDetailSheet = false
                                 } else {
-                                    lastCenteredDeviceId = null
-                                    viewModel.selectDevice(devId)
-                                    showDeviceDetailSheet = true
+                                    focusDeviceOnMap(devId)
                                 }
                             },
                             routeHistory = routeHistory,
+                            isMapPlaybackPanelOpen = isMapPlaybackPanelOpen,
                             isPlaybackActive = isPlaybackActive,
                             onTogglePlayback = {
-                                if (!isPlaybackActive && routeHistory.isNotEmpty() && playbackStepIndex >= routeHistory.size - 1) {
-                                    playbackStepIndex = 0
+                                if (!isPlaybackActive && routeHistory.isNotEmpty()) {
+                                    if (playbackStepIndex >= routeHistory.size - 1) {
+                                        playbackStepIndex = 0
+                                    }
+                                    isCameraFollowLocked = true
                                 }
                                 isPlaybackActive = !isPlaybackActive
                             },
@@ -811,6 +937,10 @@ fun DashboardScreen(
                             persistentMapCenterLng = persistentMapCenterLng,
                             persistentMapZoom = persistentMapZoom,
                             mapRecenterTrigger = mapRecenterTrigger,
+                            deviceFocusTrigger = deviceFocusTrigger,
+                            onFocusSelectedDevice = {
+                                selectedDeviceId?.let { focusDeviceOnMap(it) }
+                            },
                             isCameraFollowLocked = isCameraFollowLocked,
                             onCameraFollowLockChanged = { isCameraFollowLocked = it },
                             onViewportChanged = { lat, lng, zm ->
@@ -838,6 +968,7 @@ fun DashboardScreen(
                             onOpenFleetDrawer = { isDeviceDrawerOpen = true },
                             onShowDeviceDetailSheet = { showDeviceDetailSheet = true },
                             onLoadPlaybackHistory = { devId ->
+                                isMapPlaybackPanelOpen = true
                                 isPlaybackActive = false
                                 playbackStepIndex = 0
                                 playbackSpeedMultiplier = 1
@@ -848,6 +979,7 @@ fun DashboardScreen(
                                 viewModel.loadPlaybackHistory(devId)
                             },
                             onClearRouteHistory = {
+                                isMapPlaybackPanelOpen = false
                                 isPlaybackActive = false
                                 playbackStepIndex = 0
                                 viewModel.clearRouteHistory()
@@ -857,6 +989,29 @@ fun DashboardScreen(
                                 persistentMapCenterLng = lng
                                 persistentMapZoom = zm
                                 mapRecenterTrigger++
+                            },
+                            playbackSpeedMultiplier = playbackSpeedMultiplier,
+                            onSetPlaybackSpeedMultiplier = { playbackSpeedMultiplier = it },
+                            playbackLoop = playbackLoop,
+                            onTogglePlaybackLoop = { playbackLoop = !playbackLoop },
+                            playbackRangeMode = playbackRangeMode,
+                            onSetPlaybackRangeMode = { playbackRangeMode = it },
+                            predefinedRange = predefinedRange,
+                            onSetPredefinedRange = { predefinedRange = it },
+                            customStartCalendar = customStartCalendar,
+                            onSetCustomStartCalendar = { customStartCalendar = it },
+                            customEndCalendar = customEndCalendar,
+                            onSetCustomEndCalendar = { customEndCalendar = it },
+                            onFetchHistoryRange = { devId, fromDate, toDate ->
+                                isMapPlaybackPanelOpen = true
+                                isPlaybackActive = false
+                                playbackStepIndex = 0
+                                playbackSpeedMultiplier = 1
+                                playbackLoop = false
+                                animatedPlaybackLat = null
+                                animatedPlaybackLng = null
+                                animatedPlaybackCourse = null
+                                viewModel.loadPlaybackHistoryRange(devId, fromDate, toDate)
                             }
                         )
                     }
@@ -869,6 +1024,7 @@ fun DashboardScreen(
                             routeHistory = routeHistory,
                             historyLoading = historyLoading,
                             selectedDeviceId = selectedDeviceId,
+                            hasPendingCustomPlayback = (pendingCustomPlayback != null),
                             isPlaybackActive = isPlaybackActive,
                             onSetPlaybackActive = { isPlaybackActive = it },
                             playbackStepIndex = playbackStepIndex,
@@ -945,7 +1101,18 @@ fun DashboardScreen(
                         ReportsTab(
                             viewModel = viewModel,
                             devices = devices,
-                            appLanguage = appLanguage
+                            appLanguage = appLanguage,
+                            onViewPlayback = { devId ->
+                                lastCenteredDeviceId = null
+                                viewModel.selectDevice(devId)
+                                currentTab = 2
+                            },
+                            onViewCustomPlayback = { devId, startMs, endMs ->
+                                lastCenteredDeviceId = null
+                                pendingCustomPlayback = Triple(devId, startMs, endMs)
+                                viewModel.selectDevice(devId)
+                                currentTab = 2
+                            }
                         )
                     }
                     7 -> {
@@ -1056,6 +1223,18 @@ fun DashboardScreen(
                 )
             }
         val detailPos = realtimePositions[selectedDeviceId]
+            ?: cachedDevices.find { it.id == selectedDeviceId }?.let { cached ->
+                if (cached.latitude != 0.0 && cached.longitude != 0.0) {
+                    com.example.data.model.Position(
+                        deviceId = cached.id,
+                        latitude = cached.latitude,
+                        longitude = cached.longitude,
+                        speed = cached.speed / 1.852,
+                        address = cached.address,
+                        deviceTime = cached.lastUpdate
+                    )
+                } else null
+            }
 
         DeviceDetailBottomSheet(
             device = detailDev,
@@ -1066,6 +1245,7 @@ fun DashboardScreen(
             onDismissRequest = { showDeviceDetailSheet = false },
             onPlaybackClick = { devId ->
                 showDeviceDetailSheet = false
+                isMapPlaybackPanelOpen = true
                 isPlaybackActive = false
                 playbackStepIndex = 0
                 playbackSpeedMultiplier = 1
@@ -1080,11 +1260,18 @@ fun DashboardScreen(
                 viewModel.triggerFeedback("Command dispatcher opened for asset #$devId")
             },
             onCenterMapClick = { lat, lng ->
-                persistentMapCenterLat = lat
-                persistentMapCenterLng = lng
-                persistentMapZoom = 17.0f
-                isCameraFollowLocked = true
-                mapRecenterTrigger++
+                showDeviceDetailSheet = false
+                val targetId = selectedDeviceId
+                if (targetId != null) {
+                    focusDeviceOnMap(targetId, lat, lng)
+                } else {
+                    persistentMapCenterLat = lat
+                    persistentMapCenterLng = lng
+                    persistentMapZoom = 18.8f
+                    isCameraFollowLocked = true
+                    mapRecenterTrigger++
+                    deviceFocusTrigger++
+                }
                 viewModel.triggerFeedback("Map focused on target vehicle")
             }
         )
@@ -1100,17 +1287,9 @@ fun DashboardScreen(
         selectedDeviceId = selectedDeviceId,
         unitSystem = unitSystem,
         onSelectDevice = { devId, targetLat, targetLng ->
-            lastCenteredDeviceId = null
-            viewModel.selectDevice(devId)
             isDeviceDrawerOpen = false
             currentTab = 1
-            if (targetLat != null && targetLng != null && targetLat != 0.0 && targetLng != 0.0) {
-                persistentMapCenterLat = targetLat
-                persistentMapCenterLng = targetLng
-                persistentMapZoom = 18.0f
-                isCameraFollowLocked = true
-            }
-            mapRecenterTrigger++
+            focusDeviceOnMap(devId, targetLat, targetLng)
             val devName = devices.find { it.id == devId }?.name ?: cachedDevices.find { it.id == devId }?.name ?: "Asset #$devId"
             viewModel.triggerFeedback("Tracking $devName on map")
         },

@@ -19,6 +19,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -30,6 +31,7 @@ import coil.compose.rememberAsyncImagePainter
 import com.example.data.model.Position
 import com.example.ui.theme.MC
 import com.google.android.gms.maps.CameraUpdateFactory
+import com.google.android.gms.maps.MapsInitializer
 import com.google.android.gms.maps.model.CameraPosition
 import com.google.android.gms.maps.model.LatLng
 import com.google.android.gms.maps.model.LatLngBounds
@@ -109,6 +111,17 @@ private fun formatLastUpdate(rawTime: String?): String {
     } catch (e: Exception) {
         "Just now"
     }
+}
+
+private fun decimateLatLngs(points: List<LatLng>, maxPoints: Int): List<LatLng> {
+    if (points.size <= maxPoints || maxPoints < 2) return points
+    val result = ArrayList<LatLng>(maxPoints)
+    val step = (points.size - 1).toDouble() / (maxPoints - 1).toDouble()
+    for (i in 0 until maxPoints - 1) {
+        result.add(points[(i * step).toInt()])
+    }
+    result.add(points.last())
+    return result
 }
 
 private fun parseHexColor(hex: String, fallback: Color = MC.AccentPrimary): Color {
@@ -294,7 +307,14 @@ fun SlippyMap(
     onViewportChanged: (Double, Double, Float) -> Unit = { _, _, _ -> },
     onUserInteraction: () -> Unit = {},
     recenterTriggerKey: Any? = null,
+    focusZoom: Float = 18.8f,
+    forceFocusTrigger: Any? = null,
+    fitRouteTrigger: Int = 0,
     playbackStepIndex: Int = -1,
+    animatedPlaybackLat: Double? = null,
+    animatedPlaybackLng: Double? = null,
+    animatedPlaybackCourse: Float? = null,
+    isPlaybackPlaying: Boolean = false,
     colorMoving: String = "#10B981",
     colorIdle: String = "#F59E0B",
     colorOffline: String = "#EF4444",
@@ -334,74 +354,186 @@ fun SlippyMap(
         position = CameraPosition.fromLatLngZoom(LatLng(initialCenterLat, initialCenterLng), initialZoom)
     }
 
-    // Handle camera animations for recentering or selecting markers
-    LaunchedEffect(recenterTriggerKey, selectedMarkerId) {
-        if (recenterTriggerKey != null) {
-            if (selectedMarkerId != null) {
-                val targetMarker = markers.find { it.id == selectedMarkerId }
-                if (targetMarker != null && targetMarker.latitude != 0.0) {
-                    cameraPositionState.animate(
-                        CameraUpdateFactory.newLatLngZoom(
-                            LatLng(targetMarker.latitude, targetMarker.longitude),
-                            if (cameraPositionState.position.zoom < 17.5f) 18.0f else cameraPositionState.position.zoom
-                        ),
-                        250
-                    )
-                }
-            } else if (routePath.isNotEmpty() && playbackStepIndex >= 0 && playbackStepIndex < routePath.size) {
-                val activePos = routePath[playbackStepIndex]
-                if (activePos.latitude != 0.0 && activePos.longitude != 0.0) {
-                    cameraPositionState.animate(
-                        CameraUpdateFactory.newLatLngZoom(
-                            LatLng(activePos.latitude, activePos.longitude),
-                            if (cameraPositionState.position.zoom < 16.5f) 17.5f else cameraPositionState.position.zoom
-                        ),
-                        250
-                    )
-                }
-            } else if (markers.isNotEmpty()) {
-                val fitResult = calculateBoundsFit(markers, 1080, 1920, 150)
-                if (fitResult != null) {
-                    cameraPositionState.animate(
-                        CameraUpdateFactory.newLatLngZoom(LatLng(fitResult.first, fitResult.second), fitResult.third),
-                        400
-                    )
-                }
-            }
+    val context = LocalContext.current
+    var mapInstanceKey by remember { mutableStateOf(0) }
+    var isMapReady by remember { mutableStateOf(false) }
+    var isTilesLoaded by remember { mutableStateOf(false) }
+    var showTilesPill by remember { mutableStateOf(false) }
+    var showRetryButton by remember { mutableStateOf(false) }
+    var retryTrigger by remember { mutableStateOf(0) }
+
+    LaunchedEffect(mapInstanceKey) {
+        try {
+            MapsInitializer.initialize(context.applicationContext, MapsInitializer.Renderer.LATEST) {}
+        } catch (_: Exception) {
+            // Safe fallback if already initialized or Play Services temporarily unavailable
         }
     }
 
-    // Automatically fit route when playback path is provided
-    var lastFittedRouteHash by remember { mutableStateOf(0) }
-    LaunchedEffect(routePath) {
-        if (routePath.isNotEmpty()) {
-            val currentHash = routePath.hashCode()
-            if (currentHash != lastFittedRouteHash) {
-                lastFittedRouteHash = currentHash
-                val validPoints = routePath.filter { it.latitude != 0.0 && it.longitude != 0.0 }
-                if (validPoints.isNotEmpty()) {
-                    try {
-                        val boundsBuilder = LatLngBounds.Builder()
-                        validPoints.forEach { boundsBuilder.include(LatLng(it.latitude, it.longitude)) }
-                        val bounds = boundsBuilder.build()
+    val targetMarker = remember(markers, selectedMarkerId) {
+        selectedMarkerId?.let { id -> markers.find { it.id == id } }
+    }
+
+    // Handle camera fly-to animations for selecting, recentering, playback, or fleet fit
+    var lastAnimatedSelectedId by remember { mutableStateOf<Long?>(null) }
+    var lastHandledFocusTrigger by remember { mutableStateOf<Any?>(null) }
+    var lastBoundsFitTrigger by remember { mutableStateOf<Any?>(null) }
+
+    LaunchedEffect(
+        isMapReady,
+        recenterTriggerKey,
+        forceFocusTrigger,
+        selectedMarkerId,
+        targetMarker?.latitude,
+        targetMarker?.longitude,
+        isPlaybackPlaying
+    ) {
+        if (!isMapReady) return@LaunchedEffect
+        val isExplicitFocus = forceFocusTrigger != null && forceFocusTrigger != 0 && forceFocusTrigger != lastHandledFocusTrigger
+        val hasRecenter = recenterTriggerKey != null
+        if (!hasRecenter && !isExplicitFocus) return@LaunchedEffect
+
+        try {
+            if (selectedMarkerId != null && routePath.isEmpty()) {
+                val targetLat = targetMarker?.latitude?.takeIf { it != 0.0 }
+                    ?: initialCenterLat.takeIf { it != 0.0 && !(it == 8.7832 && initialCenterLng == 38.7405) }
+                val targetLng = targetMarker?.longitude?.takeIf { it != 0.0 }
+                    ?: initialCenterLng.takeIf { it != 0.0 && !(initialCenterLat == 8.7832 && it == 38.7405) }
+
+                if (targetLat != null && targetLng != null) {
+                    val isNewSelection = (lastAnimatedSelectedId != selectedMarkerId)
+                    val targetLatLng = LatLng(targetLat, targetLng)
+                    val currentZoom = cameraPositionState.position.zoom
+
+                    val cameraUpdate = if (isExplicitFocus || isNewSelection || currentZoom < focusZoom - 0.3f) {
+                        val desiredZoom = if (isNewSelection) {
+                            focusZoom
+                        } else {
+                            maxOf(currentZoom, focusZoom)
+                        }
+                        CameraUpdateFactory.newLatLngZoom(targetLatLng, desiredZoom)
+                    } else {
+                        CameraUpdateFactory.newLatLng(targetLatLng)
+                    }
+
+                    val animDuration = if (isExplicitFocus || isNewSelection) 650 else 300
+                    cameraPositionState.animate(cameraUpdate, animDuration)
+                    lastAnimatedSelectedId = selectedMarkerId
+                    lastBoundsFitTrigger = recenterTriggerKey
+                    if (forceFocusTrigger != null) {
+                        lastHandledFocusTrigger = forceFocusTrigger
+                    }
+                }
+            } else if (routePath.isNotEmpty() && playbackStepIndex >= 0 && playbackStepIndex < routePath.size) {
+                lastAnimatedSelectedId = null
+                val activePos = routePath[playbackStepIndex]
+                val targetLat = (animatedPlaybackLat ?: activePos.latitude).takeIf { it != 0.0 } ?: activePos.latitude
+                val targetLng = (animatedPlaybackLng ?: activePos.longitude).takeIf { it != 0.0 } ?: activePos.longitude
+                if (targetLat != 0.0 && targetLng != 0.0) {
+                    val currentZoom = cameraPositionState.position.zoom
+                    val desiredZoom = if (isExplicitFocus) {
+                        focusZoom
+                    } else if (currentZoom < 15.5f) {
+                        17.2f
+                    } else {
+                        currentZoom
+                    }
+                    val animDuration = if (isExplicitFocus) 350 else if (isPlaybackPlaying) 140 else 260
+                    cameraPositionState.animate(
+                        CameraUpdateFactory.newLatLngZoom(LatLng(targetLat, targetLng), desiredZoom),
+                        animDuration
+                    )
+                    lastBoundsFitTrigger = recenterTriggerKey
+                    if (forceFocusTrigger != null) {
+                        lastHandledFocusTrigger = forceFocusTrigger
+                    }
+                }
+            } else if (selectedMarkerId == null) {
+                if (lastAnimatedSelectedId != null) {
+                    // Deselected by tapping empty map space: do not snap camera out to all fleet
+                    lastAnimatedSelectedId = null
+                    lastBoundsFitTrigger = recenterTriggerKey
+                } else if (markers.isNotEmpty() && recenterTriggerKey != null && recenterTriggerKey != lastBoundsFitTrigger) {
+                    lastBoundsFitTrigger = recenterTriggerKey
+                    val fitResult = calculateBoundsFit(markers, 1080, 1920, 150)
+                    if (fitResult != null) {
                         cameraPositionState.animate(
-                            CameraUpdateFactory.newLatLngBounds(bounds, 120),
-                            500
-                        )
-                    } catch (e: Exception) {
-                        val first = validPoints.first()
-                        cameraPositionState.animate(
-                            CameraUpdateFactory.newLatLngZoom(LatLng(first.latitude, first.longitude), 14f),
-                            500
+                            CameraUpdateFactory.newLatLngZoom(LatLng(fitResult.first, fitResult.second), fitResult.third),
+                            450
                         )
                     }
                 }
             }
+        } catch (_: Exception) {
+            // Map camera factory may not be ready during early composition/disposal
         }
     }
 
-    // Notify viewport changes when user stops panning/zooming
-    LaunchedEffect(cameraPositionState.isMoving) {
+    // Automatically fit route when playback path is provided and map is ready (or fitRouteTrigger pressed)
+    var lastFittedRouteHash by remember { mutableStateOf(0) }
+    var lastHandledFitRouteTrigger by remember { mutableStateOf(0) }
+    LaunchedEffect(routePath, isMapReady, fitRouteTrigger) {
+        if (routePath.isEmpty()) {
+            lastFittedRouteHash = 0
+            return@LaunchedEffect
+        }
+        if (!isMapReady) return@LaunchedEffect
+
+        val validPoints = routePath.filter {
+            !it.latitude.isNaN() && !it.longitude.isNaN() && it.latitude != 0.0 && it.longitude != 0.0
+        }
+        if (validPoints.isEmpty()) return@LaunchedEffect
+
+        val currentHash = validPoints.size * 31 + validPoints.first().hashCode() * 17 + validPoints.last().hashCode()
+        val isExplicitFit = fitRouteTrigger > 0 && fitRouteTrigger != lastHandledFitRouteTrigger
+        if (currentHash == lastFittedRouteHash && !isExplicitFit) return@LaunchedEffect
+        lastHandledFitRouteTrigger = fitRouteTrigger
+
+        try {
+            val minLat = validPoints.minOf { it.latitude }
+            val maxLat = validPoints.maxOf { it.latitude }
+            val minLng = validPoints.minOf { it.longitude }
+            val maxLng = validPoints.maxOf { it.longitude }
+
+            if (validPoints.size == 1 || (abs(maxLat - minLat) < 0.0003 && abs(maxLng - minLng) < 0.0003)) {
+                val first = validPoints.first()
+                cameraPositionState.animate(
+                    CameraUpdateFactory.newLatLngZoom(LatLng(first.latitude, first.longitude), 16.0f),
+                    450
+                )
+            } else {
+                val boundsBuilder = LatLngBounds.Builder()
+                validPoints.forEach { boundsBuilder.include(LatLng(it.latitude, it.longitude)) }
+                val bounds = boundsBuilder.build()
+                cameraPositionState.animate(
+                    CameraUpdateFactory.newLatLngBounds(bounds, 120),
+                    500
+                )
+            }
+            lastFittedRouteHash = currentHash
+        } catch (_: Exception) {
+            try {
+                val fitResult = calculatePositionBoundsFit(validPoints)
+                if (fitResult != null) {
+                    cameraPositionState.animate(
+                        CameraUpdateFactory.newLatLngZoom(LatLng(fitResult.first, fitResult.second), fitResult.third),
+                        450
+                    )
+                    lastFittedRouteHash = currentHash
+                }
+            } catch (_: Exception) {
+                // Ignore if map view is not initialized yet
+            }
+        }
+    }
+
+    // Unlock camera follow on manual pan/zoom gestures and report viewport changes when settled
+    LaunchedEffect(cameraPositionState.isMoving, cameraPositionState.cameraMoveStartedReason) {
+        if (cameraPositionState.isMoving &&
+            cameraPositionState.cameraMoveStartedReason == CameraMoveStartedReason.GESTURE
+        ) {
+            onUserInteraction()
+        }
         if (!cameraPositionState.isMoving) {
             val target = cameraPositionState.position.target
             val currentZoom = cameraPositionState.position.zoom
@@ -409,15 +541,21 @@ fun SlippyMap(
         }
     }
 
-    var isMapLoaded by remember { mutableStateOf(false) }
-    var showRetryButton by remember { mutableStateOf(false) }
-    var retryTrigger by remember { mutableStateOf(0) }
-
-    LaunchedEffect(retryTrigger) {
+    LaunchedEffect(mapInstanceKey, retryTrigger) {
         showRetryButton = false
         kotlinx.coroutines.delay(6000)
-        if (!isMapLoaded) {
+        if (!isMapReady) {
             showRetryButton = true
+        }
+    }
+
+    LaunchedEffect(isMapReady, isTilesLoaded) {
+        if (isMapReady && !isTilesLoaded) {
+            showTilesPill = true
+            kotlinx.coroutines.delay(4000)
+            showTilesPill = false
+        } else {
+            showTilesPill = false
         }
     }
 
@@ -430,54 +568,69 @@ fun SlippyMap(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        GoogleMap(
-            modifier = Modifier.fillMaxSize(),
-            cameraPositionState = cameraPositionState,
-            properties = mapProperties,
-            uiSettings = mapUiSettings,
-            onMapLoaded = {
-                isMapLoaded = true
-                showRetryButton = false
-            },
-            onMapClick = { latLng ->
-                onUserInteraction()
-                if (drawMode == "polygon") {
-                    onDrawPointsChanged(drawnPoints + Pair(latLng.latitude, latLng.longitude))
-                } else if (drawMode == "circle") {
-                    onDrawCircleChanged(Pair(latLng.latitude, latLng.longitude), drawnCircleRadiusMeters)
-                } else {
-                    onMarkerClick(-1L)
+        key(mapInstanceKey) {
+            GoogleMap(
+                modifier = Modifier.fillMaxSize(),
+                cameraPositionState = cameraPositionState,
+                properties = mapProperties,
+                uiSettings = mapUiSettings,
+                onMapLoaded = {
+                    isMapReady = true
+                    isTilesLoaded = true
+                    showRetryButton = false
+                },
+                onMapClick = { latLng ->
+                    onUserInteraction()
+                    if (drawMode == "polygon") {
+                        onDrawPointsChanged(drawnPoints + Pair(latLng.latitude, latLng.longitude))
+                    } else if (drawMode == "circle") {
+                        onDrawCircleChanged(Pair(latLng.latitude, latLng.longitude), drawnCircleRadiusMeters)
+                    } else {
+                        onMarkerClick(-1L)
+                    }
                 }
-            }
-        ) {
-            // 1. Geofences Layer (Polygons & Circles)
-            if (isGeofenceLayerVisible) {
-                val infinitePulse = rememberInfiniteTransition(label = "pulseTransition")
-                val pulseStrokeWidth by infinitePulse.animateFloat(
-                    initialValue = 5f,
-                    targetValue = 15f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(600, easing = FastOutSlowInEasing),
-                        repeatMode = RepeatMode.Reverse
-                    ),
-                    label = "strokePulse"
-                )
-                val pulseAlpha by infinitePulse.animateFloat(
-                    initialValue = 0.25f,
-                    targetValue = 0.65f,
-                    animationSpec = infiniteRepeatable(
-                        animation = tween(600, easing = FastOutSlowInEasing),
-                        repeatMode = RepeatMode.Reverse
-                    ),
-                    label = "alphaPulse"
-                )
+            ) {
+                @OptIn(MapsComposeExperimentalApi::class)
+                MapEffect(mapInstanceKey) { _ ->
+                    isMapReady = true
+                    showRetryButton = false
+                }
 
-                geofences.forEach { gf ->
-                    val isHighlighted = (gf.id == highlightedGeofenceId)
-                    val baseColor = if (isHighlighted) MC.StatusOnline else parseHexColor(gf.colorHex, MC.AccentPrimary)
-                    val fillColor = if (isHighlighted) MC.StatusOnline.copy(alpha = pulseAlpha) else baseColor.copy(alpha = 0.25f)
-                    val strokeColor = if (isHighlighted) MC.StatusOnline else baseColor.copy(alpha = 0.95f)
-                    val currentStrokeWidth = if (isHighlighted) pulseStrokeWidth else 4f
+                // 1. Geofences Layer (Polygons & Circles)
+                if (isGeofenceLayerVisible && geofences.isNotEmpty()) {
+                    val hasHighlightedGeofence = highlightedGeofenceId != null && geofences.any { it.id == highlightedGeofenceId }
+                    var pulseStrokeWidth = 5f
+                    var pulseAlpha = 0.35f
+                    if (hasHighlightedGeofence) {
+                        val infinitePulse = rememberInfiniteTransition(label = "pulseTransition")
+                        val animatedWidth by infinitePulse.animateFloat(
+                            initialValue = 5f,
+                            targetValue = 15f,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(600, easing = FastOutSlowInEasing),
+                                repeatMode = RepeatMode.Reverse
+                            ),
+                            label = "strokePulse"
+                        )
+                        val animatedAlpha by infinitePulse.animateFloat(
+                            initialValue = 0.25f,
+                            targetValue = 0.65f,
+                            animationSpec = infiniteRepeatable(
+                                animation = tween(600, easing = FastOutSlowInEasing),
+                                repeatMode = RepeatMode.Reverse
+                            ),
+                            label = "alphaPulse"
+                        )
+                        pulseStrokeWidth = animatedWidth
+                        pulseAlpha = animatedAlpha
+                    }
+
+                    geofences.forEach { gf ->
+                        val isHighlighted = (gf.id == highlightedGeofenceId)
+                        val baseColor = if (isHighlighted) MC.StatusOnline else parseHexColor(gf.colorHex, MC.AccentPrimary)
+                        val fillColor = if (isHighlighted) MC.StatusOnline.copy(alpha = pulseAlpha) else baseColor.copy(alpha = 0.25f)
+                        val strokeColor = if (isHighlighted) MC.StatusOnline else baseColor.copy(alpha = 0.95f)
+                        val currentStrokeWidth = if (isHighlighted) pulseStrokeWidth else 4f
 
                     if (gf.type == "polygon" && gf.points.size >= 3) {
                         Polygon(
@@ -733,49 +886,109 @@ fun SlippyMap(
             // 3. Route History Playback Polyline & Markers
             if (routePath.isNotEmpty()) {
                 val fullRouteLatLngs = remember(routePath) {
-                    routePath.filter { it.latitude != 0.0 && it.longitude != 0.0 }
+                    routePath.filter { !it.latitude.isNaN() && !it.longitude.isNaN() && it.latitude != 0.0 && it.longitude != 0.0 }
                         .map { LatLng(it.latitude, it.longitude) }
                 }
+                val backgroundTrackLatLngs = remember(fullRouteLatLngs) {
+                    if (fullRouteLatLngs.size > 350) decimateLatLngs(fullRouteLatLngs, 350) else fullRouteLatLngs
+                }
+
                 if (fullRouteLatLngs.isNotEmpty()) {
-                    // Dark outer shadow backing for contrast
+                    // Outer dark contrast track
                     Polyline(
-                        points = fullRouteLatLngs,
-                        color = MC.Surface1.copy(alpha = 0.8f),
-                        width = 16f,
+                        points = backgroundTrackLatLngs,
+                        color = Color(0x99070B19),
+                        width = 15f,
                         zIndex = 1f
                     )
-                    // Main background track
+                    // Inactive future background track (sleek steel slate / primary accent)
                     Polyline(
-                        points = fullRouteLatLngs,
-                        color = MC.AccentPrimary.copy(alpha = 0.65f),
-                        width = 10f,
+                        points = backgroundTrackLatLngs,
+                        color = MC.AccentPrimary.copy(alpha = 0.50f),
+                        width = 8f,
                         zIndex = 2f
                     )
-                    // Traveled active segment
+
+                    // Traveled active segment updates once per playback step (activeMarkerState handles smooth sub-frame interpolation)
                     if (playbackStepIndex >= 0 && playbackStepIndex < fullRouteLatLngs.size) {
-                        val traveledPoints = fullRouteLatLngs.take(playbackStepIndex + 1)
-                        if (traveledPoints.isNotEmpty()) {
+                        val baseTraveled = remember(fullRouteLatLngs, playbackStepIndex) {
+                            fullRouteLatLngs.take((playbackStepIndex + 1).coerceIn(0, fullRouteLatLngs.size))
+                        }
+
+                        if (baseTraveled.isNotEmpty()) {
+                            // Static emerald glow backing (no 60fps Binder IPC animation churn)
                             Polyline(
-                                points = traveledPoints,
-                                color = MC.StatusOnline,
-                                width = 11f,
+                                points = baseTraveled,
+                                color = MC.StatusOnline.copy(alpha = 0.28f),
+                                width = 18f,
                                 zIndex = 3f
+                            )
+                            // Solid active progress polyline
+                            Polyline(
+                                points = baseTraveled,
+                                color = MC.StatusOnline,
+                                width = 10f,
+                                zIndex = 4f
                             )
                         }
                     }
 
-                    // Start Badge
+                    // Directional Chevron Arrows along the route (every ~12 points)
+                    val directionalPoints = remember(routePath) {
+                        val arrows = mutableListOf<Triple<LatLng, Float, Int>>()
+                        if (routePath.size > 8) {
+                            val step = (routePath.size / 12).coerceIn(4, 25)
+                            for (i in 2 until routePath.size - 2 step step) {
+                                val p = routePath[i]
+                                if (p.latitude != 0.0 && p.longitude != 0.0) {
+                                    arrows.add(Triple(LatLng(p.latitude, p.longitude), p.course.toFloat(), i))
+                                }
+                            }
+                        }
+                        arrows
+                    }
+                    directionalPoints.forEach { (latLng, course, crumbIdx) ->
+                        val isPassed = playbackStepIndex >= crumbIdx
+                        MarkerComposable(
+                            keys = arrayOf(crumbIdx, isPassed),
+                            state = rememberMarkerState(key = "arrow_$crumbIdx", position = latLng),
+                            zIndex = 5f
+                        ) {
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .rotate(course)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Navigation,
+                                    contentDescription = null,
+                                    tint = if (isPassed) MC.StatusOnline.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.5f),
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Start Route Badge
                     val startPos = fullRouteLatLngs.first()
+                    val startPointModel = routePath.firstOrNull()
+                    val startTimeFormatted = (startPointModel?.fixTime ?: startPointModel?.deviceTime)?.let {
+                        val local = com.example.util.TelemetrySanitizerService.formatIsoToLocalTime(it)
+                        if (local != "N/A" && local.length >= 5) local.substring(0, 5) else null
+                    }
+
                     MarkerComposable(
+                        keys = arrayOf(startPos.latitude, startPos.longitude, startTimeFormatted ?: ""),
                         state = rememberMarkerState(key = "route_start", position = startPos),
-                        title = "Start Point",
-                        zIndex = 15f
+                        title = "Route Start",
+                        zIndex = 20f
                     ) {
                         Surface(
-                            color = MC.StatusOnline,
+                            color = Color(0xFA059669),
                             shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(2.dp, Color.White),
-                            shadowElevation = 4.dp
+                            shadowElevation = 6.dp
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -788,24 +1001,36 @@ fun SlippyMap(
                                     tint = Color.White,
                                     modifier = Modifier.size(14.dp)
                                 )
-                                Text("START", color = Color.White, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.ExtraBold)
+                                Column {
+                                    Text("START", color = Color.White, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.ExtraBold)
+                                    if (startTimeFormatted != null) {
+                                        Text(startTimeFormatted, color = Color(0xFFD1FAE5), style = MaterialTheme.typography.labelSmall, fontSize = 9.sp)
+                                    }
+                                }
                             }
                         }
                     }
 
-                    // End Badge
+                    // End Route Badge
                     if (fullRouteLatLngs.size > 1) {
                         val endPos = fullRouteLatLngs.last()
+                        val endPointModel = routePath.lastOrNull()
+                        val endTimeFormatted = (endPointModel?.fixTime ?: endPointModel?.deviceTime)?.let {
+                            val local = com.example.util.TelemetrySanitizerService.formatIsoToLocalTime(it)
+                            if (local != "N/A" && local.length >= 5) local.substring(0, 5) else null
+                        }
+
                         MarkerComposable(
+                            keys = arrayOf(endPos.latitude, endPos.longitude, endTimeFormatted ?: ""),
                             state = rememberMarkerState(key = "route_end", position = endPos),
-                            title = "End Point",
-                            zIndex = 15f
+                            title = "Route Finish",
+                            zIndex = 20f
                         ) {
                             Surface(
-                                color = MC.StatusOffline,
+                                color = Color(0xFAE11D48),
                                 shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(2.dp, Color.White),
-                                shadowElevation = 4.dp
+                                shadowElevation = 6.dp
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
@@ -814,55 +1039,14 @@ fun SlippyMap(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Place,
-                                        contentDescription = "End",
+                                        contentDescription = "Finish",
                                         tint = Color.White,
                                         modifier = Modifier.size(14.dp)
                                     )
-                                    Text("END", color = Color.White, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.ExtraBold)
-                                }
-                            }
-                        }
-                    }
-
-                    // Sampled stop/event waypoints along the route
-                    val stopPoints = remember(routePath) {
-                        val stops = mutableListOf<Pair<Int, Position>>()
-                        if (routePath.size > 3) {
-                            val step = (routePath.size / 15).coerceIn(3, 30)
-                            for (i in 1 until routePath.size - 1 step step) {
-                                stops.add(i to routePath[i])
-                            }
-                        }
-                        stops
-                    }
-                    stopPoints.forEach { (idx, pos) ->
-                        if (pos.latitude != 0.0 && pos.longitude != 0.0) {
-                            val isVisited = playbackStepIndex >= idx
-                            MarkerComposable(
-                                state = rememberMarkerState(key = "stop_$idx", position = LatLng(pos.latitude, pos.longitude)),
-                                zIndex = 6f
-                            ) {
-                                Surface(
-                                    color = if (isVisited) MC.StatusOnline.copy(alpha = 0.9f) else MC.TextTertiary.copy(alpha = 0.9f),
-                                    shape = CircleShape,
-                                    border = BorderStroke(1.5.dp, Color.White),
-                                    modifier = Modifier.size(24.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        val timeStr = (pos.fixTime ?: pos.deviceTime)?.let {
-                                            try {
-                                                if (it.length >= 16) it.substring(11, 16) else null
-                                            } catch (e: Exception) { null }
-                                        }
-                                        if (timeStr != null) {
-                                            Text(timeStr, color = Color.White, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                                        } else {
-                                            Icon(
-                                                imageVector = Icons.Default.AccessTime,
-                                                contentDescription = null,
-                                                tint = Color.White,
-                                                modifier = Modifier.size(12.dp)
-                                            )
+                                    Column {
+                                        Text("FINISH", color = Color.White, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.ExtraBold)
+                                        if (endTimeFormatted != null) {
+                                            Text(endTimeFormatted, color = Color(0xFFFFE4E6), style = MaterialTheme.typography.labelSmall, fontSize = 9.sp)
                                         }
                                     }
                                 }
@@ -870,31 +1054,158 @@ fun SlippyMap(
                         }
                     }
 
-                    // Active moving playback vehicle marker
+                    // Sampled Stop / Event Waypoints along the route
+                    val stopPoints = remember(routePath) {
+                        val stops = mutableListOf<Pair<Int, Position>>()
+                        if (routePath.size > 4) {
+                            for (i in 1 until routePath.size - 1) {
+                                val curr = routePath[i]
+                                // Stationary stops: speed under 2 km/h
+                                if (curr.speedKmh < 2.0) {
+                                    if (stops.isEmpty() || (i - stops.last().first) >= 8) {
+                                        stops.add(i to curr)
+                                    }
+                                }
+                            }
+                        }
+                        stops.take(10)
+                    }
+                    stopPoints.forEach { (idx, pos) ->
+                        if (pos.latitude != 0.0 && pos.longitude != 0.0) {
+                            val isVisited = playbackStepIndex >= idx
+                            val stopTime = (pos.fixTime ?: pos.deviceTime)?.let {
+                                val local = com.example.util.TelemetrySanitizerService.formatIsoToLocalTime(it)
+                                if (local != "N/A" && local.length >= 5) local.substring(0, 5) else null
+                            } ?: "Stop"
+                            MarkerComposable(
+                                keys = arrayOf(idx, isVisited, stopTime),
+                                state = rememberMarkerState(key = "stop_evt_$idx", position = LatLng(pos.latitude, pos.longitude)),
+                                zIndex = 8f
+                            ) {
+                                Surface(
+                                    color = if (isVisited) Color(0xFFF59E0B) else Color(0xFF475569),
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.2.dp, Color.White),
+                                    shadowElevation = 3.dp
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.PauseCircle,
+                                            contentDescription = "Stop",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(11.dp)
+                                        )
+                                        Text(stopTime, color = Color.White, style = MaterialTheme.typography.labelSmall, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Active Moving Playback Vehicle Marker with Bearing Rotation & Live HUD Callout
                     if (playbackStepIndex >= 0 && playbackStepIndex < routePath.size) {
                         val activePos = routePath[playbackStepIndex]
-                        if (activePos.latitude != 0.0 && activePos.longitude != 0.0) {
-                            val activeMarkerState = rememberMarkerState(key = "active_playback_vehicle", position = LatLng(activePos.latitude, activePos.longitude))
-                            LaunchedEffect(activePos.latitude, activePos.longitude) {
-                                activeMarkerState.position = LatLng(activePos.latitude, activePos.longitude)
+                        val curLat = (animatedPlaybackLat ?: activePos.latitude).takeIf { it != 0.0 } ?: activePos.latitude
+                        val curLng = (animatedPlaybackLng ?: activePos.longitude).takeIf { it != 0.0 } ?: activePos.longitude
+                        val curCourse = animatedPlaybackCourse ?: activePos.course.toFloat()
+
+                        if (curLat != 0.0 && curLng != 0.0) {
+                            val activeMarkerState = rememberMarkerState(key = "active_playback_vehicle", position = LatLng(curLat, curLng))
+                            LaunchedEffect(curLat, curLng) {
+                                activeMarkerState.position = LatLng(curLat, curLng)
                             }
+
+                            val quantizedCourse = (((curCourse % 360f) + 360f) % 360f).let { (it / 5f).roundToInt() * 5 }
+                            val speedInt = activePos.speedKmh.roundToInt()
+                            val tStr = (activePos.fixTime ?: activePos.deviceTime)?.let {
+                                com.example.util.TelemetrySanitizerService.formatIsoToLocalTime(it).takeIf { s -> s != "N/A" }
+                            }
+
                             MarkerComposable(
+                                keys = arrayOf(playbackStepIndex, quantizedCourse, speedInt, tStr ?: "", markerIconStyle),
                                 state = activeMarkerState,
-                                zIndex = 30f
+                                zIndex = 120f
                             ) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(44.dp)
-                                        .background(MC.AccentPrimary, CircleShape)
-                                        .border(3.dp, Color.White, CircleShape)
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier.offset(y = (-4).dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.DirectionsCar,
-                                        contentDescription = "Playback vehicle",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(24.dp)
-                                    )
+                                    // Floating Live Speed & Time Callout
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = Color(0xFA0B132B),
+                                        border = BorderStroke(1.5.dp, MC.StatusOnline),
+                                        shadowElevation = 8.dp,
+                                        modifier = Modifier.padding(bottom = 4.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(6.dp)
+                                                    .background(MC.StatusOnline, CircleShape)
+                                            )
+                                            Text(
+                                                text = "$speedInt km/h",
+                                                color = Color.White,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.Black
+                                            )
+                                            if (tStr != null) {
+                                                Text(
+                                                    text = "• $tStr",
+                                                    color = Color(0xFF6EE7B7),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontSize = 9.sp
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // Rotated Vehicle Marker with Radar Halo Ring
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.size(54.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(50.dp)
+                                                .border(
+                                                    width = 2.dp,
+                                                    color = MC.StatusOnline.copy(alpha = 0.55f),
+                                                    shape = CircleShape
+                                                )
+                                        )
+
+                                        // Primary vehicle icon housing, rotated towards vehicle course
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .size(42.dp)
+                                                .rotate(curCourse)
+                                                .background(MC.AccentPrimary, CircleShape)
+                                                .border(2.5.dp, Color.White, CircleShape)
+                                        ) {
+                                            Icon(
+                                                imageVector = when (markerIconStyle) {
+                                                    "truck" -> Icons.Default.LocalShipping
+                                                    "bike" -> Icons.Default.TwoWheeler
+                                                    "arrow" -> Icons.Default.Navigation
+                                                    else -> Icons.Default.DirectionsCar
+                                                },
+                                                contentDescription = "Playback vehicle",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(24.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -902,17 +1213,53 @@ fun SlippyMap(
                 }
             }
 
-            // 4. Vehicle Markers
+            // 4. Vehicle Markers (hide static pin for the device currently playing back its route)
+            val isPlaybackOverlayActive = routePath.isNotEmpty() && playbackStepIndex >= 0
             markers.forEach { m ->
-                if (m.latitude != 0.0 && m.longitude != 0.0) {
+                val isHiddenForPlayback = isPlaybackOverlayActive && (m.id == selectedMarkerId || m.id >= 99999L)
+                if (!isHiddenForPlayback && m.latitude != 0.0 && m.longitude != 0.0) {
                     key(m.id) {
+                        val targetLatLng = LatLng(m.latitude, m.longitude)
                         val markerState = rememberMarkerState(
                             key = "marker_${m.id}",
-                            position = LatLng(m.latitude, m.longitude)
+                            position = targetLatLng
                         )
-                        LaunchedEffect(m.latitude, m.longitude) {
-                            markerState.position = LatLng(m.latitude, m.longitude)
+                        var effectiveCourse by remember { mutableStateOf(m.course) }
+
+                        LaunchedEffect(m.latitude, m.longitude, m.course) {
+                            val prev = markerState.position
+                            val distMeters = com.example.util.GeofenceUtils.calculateDistanceMeters(
+                                prev.latitude, prev.longitude,
+                                m.latitude, m.longitude
+                            )
+                            if (m.course > 0f) {
+                                effectiveCourse = m.course
+                            } else if (distMeters > 2.0) {
+                                effectiveCourse = com.example.util.GeofenceUtils.calculateBearing(
+                                    prev.latitude, prev.longitude,
+                                    m.latitude, m.longitude
+                                ).toFloat()
+                            }
+
+                            if (distMeters in 0.5..5000.0) {
+                                val startLat = prev.latitude
+                                val startLng = prev.longitude
+                                val anim = Animatable(0f)
+                                anim.animateTo(
+                                    targetValue = 1f,
+                                    animationSpec = tween(durationMillis = 320, easing = LinearEasing)
+                                ) {
+                                    val fraction = value.toDouble()
+                                    markerState.position = LatLng(
+                                        startLat + (m.latitude - startLat) * fraction,
+                                        startLng + (m.longitude - startLng) * fraction
+                                    )
+                                }
+                            } else {
+                                markerState.position = targetLatLng
+                            }
                         }
+
                         val isSelected = m.id == selectedMarkerId
                         val showDetailedCallout = (markerTriggerMode.equals("always", ignoreCase = true) || isSelected)
                         val statusColor = when (m.status.lowercase()) {
@@ -948,6 +1295,9 @@ fun SlippyMap(
                             infoCardFields.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
                         }
 
+                        val normalizedCourse = ((effectiveCourse % 360f) + 360f) % 360f
+                        val quantizedCourse = (normalizedCourse / 5f).roundToInt()
+
                         MarkerComposable(
                             keys = arrayOf<Any>(
                                 m.id,
@@ -955,6 +1305,10 @@ fun SlippyMap(
                                 m.info,
                                 m.status,
                                 m.category ?: "",
+                                m.speedKmh.roundToInt(),
+                                m.ignition ?: false,
+                                m.batteryLevel ?: -1,
+                                quantizedCourse,
                                 isSelected,
                                 showDetailedCallout,
                                 infoCardFields,
@@ -970,7 +1324,6 @@ fun SlippyMap(
                             snippet = m.info,
                             onClick = { _ ->
                                 onMarkerClick(m.id)
-                                onUserInteraction()
                                 true
                             },
                             zIndex = if (isSelected) 100f else if (showDetailedCallout) 25f else 10f
@@ -999,7 +1352,7 @@ fun SlippyMap(
                                                 fontWeight = FontWeight.Bold,
                                                 maxLines = 1
                                             )
-                                            
+
                                             // Telemetry chips summary based on configured infoCardFields
                                             Row(
                                                 verticalAlignment = Alignment.CenterVertically,
@@ -1049,28 +1402,51 @@ fun SlippyMap(
                                         )
                                     }
                                 }
+                                val isArrowMarker = markerIconStyle == "arrow" || (markerIconStyle == "auto" && m.category.equals("arrow", ignoreCase = true))
+                                val showHeadingPointer = !isArrowMarker && markerIconStyle != "pin" && (m.speedKmh > 1.0 || normalizedCourse > 0f)
                                 Box(
                                     contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(if (isSelected) 44.dp else 36.dp)
-                                        .background(statusColor.copy(alpha = 0.25f), CircleShape)
-                                        .border(if (isSelected) 3.dp else 2.dp, if (isSelected) MC.AccentPrimary else statusColor, CircleShape)
-                                        .padding(3.dp)
-                                        .background(if (isSelected) MC.AccentPrimary else statusColor, CircleShape)
+                                    modifier = Modifier.size(if (isSelected) 54.dp else 44.dp)
                                 ) {
-                                    if (customBitmapPainter != null) {
-                                        androidx.compose.foundation.Image(
-                                            painter = rememberAsyncImagePainter(customBitmapPainter),
-                                            contentDescription = "Custom Icon",
-                                            modifier = Modifier.size(if (isSelected) 24.dp else 18.dp)
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = markerIcon,
-                                            contentDescription = m.name,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(if (isSelected) 22.dp else 18.dp)
-                                        )
+                                    if (showHeadingPointer) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .rotate(normalizedCourse),
+                                            contentAlignment = Alignment.TopCenter
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Navigation,
+                                                contentDescription = null,
+                                                tint = if (isSelected) MC.AccentPrimary else statusColor,
+                                                modifier = Modifier.size(if (isSelected) 12.dp else 10.dp)
+                                            )
+                                        }
+                                    }
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(if (isSelected) 42.dp else 34.dp)
+                                            .then(if (isArrowMarker) Modifier.rotate(normalizedCourse) else Modifier)
+                                            .background(statusColor.copy(alpha = 0.25f), CircleShape)
+                                            .border(if (isSelected) 3.dp else 2.dp, if (isSelected) MC.AccentPrimary else statusColor, CircleShape)
+                                            .padding(3.dp)
+                                            .background(if (isSelected) MC.AccentPrimary else statusColor, CircleShape)
+                                    ) {
+                                        if (customBitmapPainter != null) {
+                                            androidx.compose.foundation.Image(
+                                                painter = rememberAsyncImagePainter(customBitmapPainter),
+                                                contentDescription = "Custom Icon",
+                                                modifier = Modifier.size(if (isSelected) 24.dp else 18.dp)
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = markerIcon,
+                                                contentDescription = m.name,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(if (isSelected) 22.dp else 18.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1079,10 +1455,46 @@ fun SlippyMap(
                 }
             }
         }
+        }
 
-        // Loading Overlay & Retry Logic
+        // Non-blocking tile loading indicator once GoogleMap is mounted and ready
         AnimatedVisibility(
-            visible = !isMapLoaded,
+            visible = isMapReady && showTilesPill && !isTilesLoaded,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 12.dp)
+        ) {
+            Surface(
+                color = MC.Surface1.copy(alpha = 0.92f),
+                shape = RoundedCornerShape(20.dp),
+                border = BorderStroke(1.dp, MC.Surface3),
+                shadowElevation = 6.dp
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(
+                        color = MC.AccentPrimary,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = "Loading map tiles...",
+                        color = MC.TextPrimary,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+        }
+
+        // Loading Overlay & Retry Logic (only blocks while native GoogleMap instance is not yet attached)
+        AnimatedVisibility(
+            visible = !isMapReady,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.fillMaxSize()
@@ -1109,7 +1521,7 @@ fun SlippyMap(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        "Connecting to native rendering engine and GPS tiles",
+                        "Initializing map rendering engine",
                         color = MC.TextSecondary,
                         style = MaterialTheme.typography.bodySmall,
                         textAlign = TextAlign.Center
@@ -1117,11 +1529,15 @@ fun SlippyMap(
                     if (showRetryButton) {
                         Button(
                             onClick = {
-                                isMapLoaded = false
+                                isMapReady = false
+                                isTilesLoaded = false
+                                showRetryButton = false
+                                mapInstanceKey++
                                 retryTrigger++
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = MC.AccentPrimary),
-                            shape = RoundedCornerShape(10.dp)
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
                         ) {
                             Icon(Icons.Default.Refresh, contentDescription = "Retry", modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(8.dp))

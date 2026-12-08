@@ -7,6 +7,7 @@ class SessionManager(context: Context) {
     private val prefs: SharedPreferences = context.getSharedPreferences("saas_gps_tracker_prefs", Context.MODE_PRIVATE)
 
     companion object {
+        const val DEFAULT_SERVER_URL = "http://196.189.119.67:8082/"
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_EMAIL = "email"
         private const val KEY_PASSWORD = "password"
@@ -32,7 +33,16 @@ class SessionManager(context: Context) {
     }
 
     var serverUrl: String
-        get() = try { prefs.getString(KEY_SERVER_URL, "") ?: "" } catch (_: Exception) { "" }
+        get() = try {
+            val url = prefs.getString(KEY_SERVER_URL, DEFAULT_SERVER_URL) ?: DEFAULT_SERVER_URL
+            if (url.isBlank() || url.equals("DEMO", ignoreCase = true) || url.contains("mighty-gps.pro.et", ignoreCase = true)) {
+                DEFAULT_SERVER_URL
+            } else {
+                url
+            }
+        } catch (_: Exception) {
+            DEFAULT_SERVER_URL
+        }
         set(value) = prefs.edit().putString(KEY_SERVER_URL, value).apply()
 
     var email: String

@@ -20,10 +20,12 @@ object FleetComparisonManager {
     private const val REQUEST_TIMEOUT_MS = 6_000L // Reduced timeout (5-8s range) to prevent slow network hanging
     private const val MAX_RETRIES = 1 // Tightened retry: max 1 fast retry
     private const val RETRY_DELAY_MS = 300L
+    private const val MULTI_DEVICE_CHUNK_SIZE = 8 // Chunk fleet to avoid URL length or server request limit
 
     /**
      * Executes the fleet comparison report pipeline with:
-     * 1. Multi-device batching: fetches summaries for the fleet in 1 single HTTP request via queryFleetComparisonRowsBatch.
+     * 1. Multi-device batching: splits devices into chunks (e.g. 8), querying via queryFleetComparisonRowsBatch
+     *    with explicit deviceIds list to guarantee reliability across all Traccar user permission tiers.
      * 2. Detailed Logcat timing: logs start time, end time, duration (ms), and success status for each device / batch.
      * 3. Elimination of heavy route history fallback (allowRouteFallback = false).
      * 4. Tightened timeout (6s) and maximum 1 fast retry.
@@ -38,50 +40,61 @@ object FleetComparisonManager {
         Log.d(TAG, "Starting fleet comparison stream for ${deviceIds.size} devices [Period: $periodType] at $streamStartTime")
 
         val job = launch(Dispatchers.IO) {
-            // First, attempt single HTTP batch request to fetch all devices at once
-            var batchSuccess = false
-            var resultMap: Map<Long, VehicleComparisonRow> = emptyMap()
-            var attempt = 0
+            val chunks = deviceIds.chunked(MULTI_DEVICE_CHUNK_SIZE)
+            val unresolvedDeviceIds = mutableListOf<Long>()
 
-            while (attempt <= MAX_RETRIES && !batchSuccess) {
-                val batchReqStart = System.currentTimeMillis()
-                Log.d(TAG, "Batch request attempt $attempt starting at $batchReqStart for devices: $deviceIds")
-                try {
-                    val batchResult = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
-                        viewModel.queryFleetComparisonRowsBatch(deviceIds, periodType)
-                    }
-                    val batchReqEnd = System.currentTimeMillis()
-                    val durationMs = batchReqEnd - batchReqStart
+            for (chunk in chunks) {
+                var chunkSuccess = false
+                var chunkResult: Map<Long, VehicleComparisonRow> = emptyMap()
+                var attempt = 0
 
-                    if (batchResult != null && batchResult.isNotEmpty()) {
-                        Log.i(TAG, "Batch request SUCCEEDED in ${durationMs}ms with ${batchResult.size} records")
-                        resultMap = batchResult
-                        batchSuccess = true
-                    } else {
-                        Log.w(TAG, "Batch request returned empty or timed out in ${durationMs}ms (attempt $attempt)")
+                while (attempt <= MAX_RETRIES && !chunkSuccess) {
+                    val batchReqStart = System.currentTimeMillis()
+                    Log.d(TAG, "Batch request attempt $attempt starting at $batchReqStart for chunk: $chunk")
+                    try {
+                        val result = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+                            viewModel.queryFleetComparisonRowsBatch(chunk, periodType)
+                        }
+                        val batchReqEnd = System.currentTimeMillis()
+                        val durationMs = batchReqEnd - batchReqStart
+
+                        if (result != null && result.isNotEmpty()) {
+                            Log.i(TAG, "Batch request SUCCEEDED in ${durationMs}ms with ${result.size} records")
+                            chunkResult = result
+                            chunkSuccess = true
+                        } else {
+                            Log.w(TAG, "Batch request returned empty or timed out in ${durationMs}ms (attempt $attempt)")
+                        }
+                    } catch (e: Exception) {
+                        val batchReqEnd = System.currentTimeMillis()
+                        Log.e(TAG, "Batch request FAILED in ${batchReqEnd - batchReqStart}ms (attempt $attempt): ${e.message}")
                     }
-                } catch (e: Exception) {
-                    val batchReqEnd = System.currentTimeMillis()
-                    Log.e(TAG, "Batch request FAILED in ${batchReqEnd - batchReqStart}ms (attempt $attempt): ${e.message}")
+
+                    if (!chunkSuccess && attempt < MAX_RETRIES) {
+                        delay(RETRY_DELAY_MS)
+                    }
+                    attempt++
                 }
 
-                if (!batchSuccess && attempt < MAX_RETRIES) {
-                    delay(RETRY_DELAY_MS)
+                if (chunkSuccess) {
+                    chunk.forEach { devId ->
+                        val row = chunkResult[devId]
+                        if (row != null) {
+                            trySend(row)
+                        } else {
+                            unresolvedDeviceIds.add(devId)
+                        }
+                    }
+                } else {
+                    unresolvedDeviceIds.addAll(chunk)
                 }
-                attempt++
             }
 
-            if (batchSuccess) {
-                // Emit all resolved rows from the single HTTP round-trip immediately
-                deviceIds.forEach { devId ->
-                    val devName = viewModel.devices.value.find { it.id == devId }?.name ?: "Device #$devId"
-                    val row = resultMap[devId] ?: VehicleComparisonRow(deviceId = devId, deviceName = devName)
-                    trySend(row)
-                }
-            } else {
-                Log.w(TAG, "Falling back to per-device individual queries with concurrency control")
+            // If any chunk failed or returned empty, query individual devices with concurrency control
+            if (unresolvedDeviceIds.isNotEmpty()) {
+                Log.w(TAG, "Falling back to per-device individual queries for ${unresolvedDeviceIds.size} devices")
                 val semaphore = Semaphore(2)
-                deviceIds.forEach { devId ->
+                unresolvedDeviceIds.forEach { devId ->
                     semaphore.withPermit {
                         val devName = viewModel.devices.value.find { it.id == devId }?.name ?: "Device #$devId"
                         val devStart = System.currentTimeMillis()

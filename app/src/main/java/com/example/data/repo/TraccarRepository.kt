@@ -13,10 +13,15 @@ import com.example.data.model.*
 import com.example.data.pref.SessionManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -72,6 +77,21 @@ class TraccarRepository(private val context: Context) {
         return summaryCache.get(cacheKey) != null || tripsCache.get(cacheKey) != null
     }
 
+    // Real-time sync & lifecycle state
+    private val sessionRefreshMutex = Mutex()
+    private val liveRefreshMutex = Mutex()
+    private var liveSyncLoopJob: Job? = null
+    private var dbFlushJob: Job? = null
+
+    @Volatile
+    private var isForegroundLiveActive = true
+
+    @Volatile
+    private var lastSessionVerifiedAt = 0L
+
+    @Volatile
+    private var lastDeviceMetadataRefreshAt = 0L
+
     // Sandbox Simulation helpers
     private var isSimulating = false
     private val simulatedPositions = mutableMapOf<Long, Position>()
@@ -81,19 +101,30 @@ class TraccarRepository(private val context: Context) {
     init {
         com.example.data.api.TraccarCookieJar.init(context)
         initializeServices()
-        observeWebSocketUpdates()
     }
 
     private fun isDemo(): Boolean {
         return sessionManager.serverUrl.equals("DEMO", ignoreCase = true) || sessionManager.serverUrl.isBlank()
     }
 
-    fun initializeServices() {
+    @Volatile
+    private var pendingCredentials: Pair<String, String>? = null
+
+    private fun activeCredentials(): Pair<String, String>? {
+        pendingCredentials?.let { return it }
+        val email = sessionManager.email
+        val password = sessionManager.password
+        return if (email.isNotBlank() && password.isNotEmpty()) Pair(email, password) else null
+    }
+
+    fun initializeServices(overrideServerUrl: String? = null) {
         try {
-            val serverUrl = sessionManager.serverUrl
+            val serverUrl = overrideServerUrl ?: sessionManager.serverUrl
             routeReportEndpointUnavailable = false
-            if (isDemo()) {
+            val isDemoMode = serverUrl.equals("DEMO", ignoreCase = true) || serverUrl.isBlank()
+            if (isDemoMode) {
                 Log.d(TAG, "Configuring Sandbox Demo Simulation Mode...")
+                liveSyncLoopJob?.cancel()
                 traccarApi = null
                 traccarSocket = null
                 _isSocketConnected.value = true
@@ -102,24 +133,21 @@ class TraccarRepository(private val context: Context) {
                 stopSandboxSimulation()
                 Log.d(TAG, "Configuring REST & WebSocket API clients for: $serverUrl")
                 traccarApi = TraccarApi.create(serverUrl, sessionManager) {
-                    val email = sessionManager.email
-                    val password = sessionManager.password
-                    if (email.isNotBlank() && password.isNotBlank()) {
-                        Pair(email, password)
-                    } else null
+                    activeCredentials()
                 }
-                traccarSocket = TraccarWebSocket(serverUrl) {
-                    val email = sessionManager.email
-                    val password = sessionManager.password
-                    if (email.isNotBlank() && password.isNotBlank()) {
-                        Pair(email, password)
-                    } else null
-                }
-                
-                // Connect socket if user is logged in
+                traccarSocket = TraccarWebSocket(
+                    serverUrl = serverUrl,
+                    credentialsProvider = { activeCredentials() },
+                    onBeforeConnect = {
+                        ensureValidSession()
+                    }
+                )
+
+                // Connect socket & adaptive live sync if user is logged in
                 if (sessionManager.isLoggedIn) {
                     traccarSocket?.connect()
                     traccarSocket?.startStalenessWatchdog()
+                    startLiveSyncLoop()
                 }
             }
             observeWebSocketUpdates()
@@ -131,7 +159,49 @@ class TraccarRepository(private val context: Context) {
         }
     }
 
-    private var webSocketCollectJob: kotlinx.coroutines.Job? = null
+    suspend fun ensureValidSession() {
+        if (isDemo()) return
+        val api = traccarApi ?: return
+        val email = sessionManager.email
+        val password = sessionManager.password
+        if (email.isBlank() || password.isEmpty()) return
+
+        sessionRefreshMutex.withLock {
+            val serverUrl = sessionManager.serverUrl.trim()
+            val normalized = if (serverUrl.endsWith("/")) serverUrl else "$serverUrl/"
+            val httpUrl = normalized.toHttpUrlOrNull()
+            val hasCookie = httpUrl != null && com.example.data.api.TraccarCookieJar.loadForRequest(httpUrl).isNotEmpty()
+            val now = System.currentTimeMillis()
+            if (hasCookie && (now - lastSessionVerifiedAt < 10_000L)) {
+                return
+            }
+
+            if (hasCookie) {
+                try {
+                    api.getCurrentSession()
+                    lastSessionVerifiedAt = System.currentTimeMillis()
+                    return
+                } catch (_: Exception) {
+                    // Cookie expired on server; re-authenticate below
+                }
+            }
+
+            try {
+                api.login(email, password)
+                lastSessionVerifiedAt = System.currentTimeMillis()
+            } catch (_: Exception) {
+                try {
+                    val basicAuth = okhttp3.Credentials.basic(email, password, java.nio.charset.StandardCharsets.UTF_8)
+                    api.loginWithBasicAuth(basicAuth)
+                    lastSessionVerifiedAt = System.currentTimeMillis()
+                } catch (e2: Exception) {
+                    Log.w(TAG, "Session refresh before WebSocket connect failed: ${e2.message}")
+                }
+            }
+        }
+    }
+
+    private var webSocketCollectJob: Job? = null
 
     private fun observeWebSocketUpdates() {
         webSocketCollectJob?.cancel()
@@ -150,36 +220,42 @@ class TraccarRepository(private val context: Context) {
             }
             launch {
                 socket.connectionState.collect { connected ->
+                    val wasConnected = _isSocketConnected.value
                     _isSocketConnected.value = connected
+                    if (wasConnected && !connected && sessionManager.isLoggedIn && !isDemo()) {
+                        // Immediately pull a REST snapshot on unexpected disconnect so live view doesn't stall
+                        refreshLivePositions(includeDevices = false)
+                    }
                 }
             }
         }
     }
 
-    private var lastPositionEmissionTime = 0L
-
     private fun handleSocketUpdate(update: SocketUpdate) {
         update.positions?.let { positions ->
-            val current = _realtimePositions.value.toMutableMap()
-            positions.forEach { current[it.deviceId] = it }
-            
-            val now = System.currentTimeMillis()
-            val throttleIntervalMs = (sessionManager.positionUpdateInterval).coerceAtLeast(1) * 1000L
-            if (now - lastPositionEmissionTime >= throttleIntervalMs || _realtimePositions.value.isEmpty()) {
-                lastPositionEmissionTime = now
-                _realtimePositions.value = current
-            }
-            
-            // Cache positions on the local database for offline usage in background thread
-            scope.launch(Dispatchers.IO) {
-                updateDevicesDatabase(devices = _realtimeDevices.value, lastPositions = current)
-            }
+            applyIncomingPositions(positions, fromLiveSocket = true)
         }
 
         update.devices?.let { devices ->
-            _realtimeDevices.value = devices
-            scope.launch(Dispatchers.IO) {
-                updateDevicesDatabase(devices = devices, lastPositions = _realtimePositions.value)
+            val currentDevices = _realtimeDevices.value.associateBy { it.id }.toMutableMap()
+            var anyDeviceChanged = false
+            devices.forEach { dev ->
+                val existing = currentDevices[dev.id]
+                if (existing != null) {
+                    val mergedAttrs = existing.attributes.toMutableMap().apply { putAll(dev.attributes) }
+                    val updated = dev.copy(attributes = mergedAttrs)
+                    if (updated != existing) {
+                        currentDevices[dev.id] = updated
+                        anyDeviceChanged = true
+                    }
+                } else {
+                    currentDevices[dev.id] = dev
+                    anyDeviceChanged = true
+                }
+            }
+            if (anyDeviceChanged) {
+                _realtimeDevices.value = currentDevices.values.toList()
+                scheduleDatabaseFlush()
             }
         }
 
@@ -190,7 +266,7 @@ class TraccarRepository(private val context: Context) {
                     val lastPos = _realtimePositions.value[event.deviceId]
                     val lat = lastPos?.latitude ?: 0.0
                     val lng = lastPos?.longitude ?: 0.0
-                    
+
                     val alert = CachedAlert(
                         deviceId = event.deviceId,
                         deviceName = deviceName,
@@ -204,6 +280,165 @@ class TraccarRepository(private val context: Context) {
                 }
             }
         }
+    }
+
+    private fun applyIncomingPositions(
+        incomingPositions: List<Position>,
+        fromLiveSocket: Boolean
+    ): Boolean {
+        if (incomingPositions.isEmpty()) return false
+        val current = _realtimePositions.value.toMutableMap()
+        val updatedDeviceIds = mutableSetOf<Long>()
+
+        for (pos in incomingPositions) {
+            if (pos.deviceId <= 0L) continue
+            val existing = current[pos.deviceId]
+            if (shouldAcceptPosition(existing, pos)) {
+                current[pos.deviceId] = pos
+                updatedDeviceIds.add(pos.deviceId)
+            }
+        }
+
+        if (updatedDeviceIds.isEmpty()) return false
+
+        // Publish updated coordinates immediately for zero-lag map rendering
+        _realtimePositions.value = current
+
+        val mergedDevices = mergePositionsIntoDevices(
+            devices = _realtimeDevices.value,
+            positions = current,
+            liveUpdatedIds = if (fromLiveSocket) updatedDeviceIds else emptySet()
+        )
+        if (mergedDevices != _realtimeDevices.value) {
+            _realtimeDevices.value = mergedDevices
+        }
+
+        // Coalesce Room DB persistence so high-frequency streams do not trigger UI recomposition storms
+        scheduleDatabaseFlush()
+        return true
+    }
+
+    private fun mergePositionsIntoDevices(
+        devices: List<Device>,
+        positions: Map<Long, Position>,
+        liveUpdatedIds: Set<Long> = emptySet()
+    ): List<Device> {
+        if (devices.isEmpty()) return devices
+        val nowMs = System.currentTimeMillis()
+        return devices.map { dev ->
+            val pos = positions[dev.id]
+            if (pos != null) {
+                val mergedAttrs = dev.attributes.toMutableMap()
+                pos.attributes.forEach { (k, v) ->
+                    if (k == "ignition" || k == "batteryLevel" || k == "battery" || k == "power" || k == "motion") {
+                        mergedAttrs[k] = v
+                    }
+                }
+                val isMoving = pos.speedKmh > 1.0
+                val isIgnitionOn = (pos.attributes["ignition"] as? Boolean) == true
+                val isFresh = dev.id in liveUpdatedIds || isRecentPosition(pos, nowMs)
+                val derivedStatus = if (isMoving || isIgnitionOn || isFresh || dev.status == "online") {
+                    "online"
+                } else {
+                    dev.status
+                }
+                dev.copy(
+                    status = derivedStatus,
+                    lastUpdate = pos.fixTime ?: pos.deviceTime ?: dev.lastUpdate,
+                    positionId = if (pos.id > 0) pos.id else dev.positionId,
+                    attributes = mergedAttrs
+                )
+            } else dev
+        }
+    }
+
+    private fun scheduleDatabaseFlush() {
+        dbFlushJob?.cancel()
+        dbFlushJob = scope.launch(Dispatchers.IO) {
+            delay(1_500L)
+            val devicesSnapshot = _realtimeDevices.value
+            val positionsSnapshot = _realtimePositions.value
+            if (devicesSnapshot.isNotEmpty()) {
+                updateDevicesDatabase(devices = devicesSnapshot, lastPositions = positionsSnapshot)
+            }
+        }
+    }
+
+    suspend fun refreshLivePositions(includeDevices: Boolean = false) {
+        if (isDemo() || !sessionManager.isLoggedIn) return
+        val api = traccarApi ?: return
+
+        liveRefreshMutex.withLock {
+            try {
+                if (includeDevices) {
+                    val devices = try {
+                        api.getDevices(all = true)
+                    } catch (_: Exception) {
+                        api.getDevices(all = null)
+                    }
+                    lastDeviceMetadataRefreshAt = System.currentTimeMillis()
+                    if (devices.isNotEmpty()) {
+                        val merged = mergePositionsIntoDevices(devices, _realtimePositions.value)
+                        if (merged != _realtimeDevices.value) {
+                            _realtimeDevices.value = merged
+                        }
+                    }
+                }
+                val latestPositions = api.getLatestPositions()
+                if (latestPositions.isNotEmpty()) {
+                    applyIncomingPositions(latestPositions, fromLiveSocket = false)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Live REST sync notice: ${e.message}")
+            }
+        }
+    }
+
+    private fun startLiveSyncLoop() {
+        liveSyncLoopJob?.cancel()
+        liveSyncLoopJob = scope.launch {
+            while (isActive && sessionManager.isLoggedIn && !isDemo()) {
+                val foreground = isForegroundLiveActive
+                val socketConnected = _isSocketConnected.value
+                val lastDataAt = traccarSocket?.lastDataMessageAt ?: 0L
+                val now = System.currentTimeMillis()
+
+                val shouldPollPositions = when {
+                    !socketConnected -> true
+                    foreground && (lastDataAt == 0L || (now - lastDataAt > 6_000L)) -> true
+                    else -> false
+                }
+                val shouldRefreshDevices = foreground && (now - lastDeviceMetadataRefreshAt > 20_000L)
+
+                if (shouldPollPositions || shouldRefreshDevices) {
+                    refreshLivePositions(includeDevices = shouldRefreshDevices)
+                }
+
+                val delayMs = when {
+                    foreground && !socketConnected -> 2_000L
+                    foreground && socketConnected -> 2_500L
+                    else -> 15_000L
+                }
+                delay(delayMs)
+            }
+        }
+    }
+
+    fun setLiveForegroundActive(active: Boolean) {
+        isForegroundLiveActive = active
+        if (active && sessionManager.isLoggedIn && !isDemo()) {
+            if (liveSyncLoopJob == null || liveSyncLoopJob?.isActive != true) {
+                startLiveSyncLoop()
+            }
+        }
+    }
+
+    suspend fun syncLiveNow() {
+        if (isDemo() || !sessionManager.isLoggedIn) return
+        if (!_isSocketConnected.value) {
+            traccarSocket?.connect()
+        }
+        refreshLivePositions(includeDevices = true)
     }
 
     private suspend fun updateDevicesDatabase(devices: List<Device>, lastPositions: Map<Long, Position>) {
@@ -225,20 +460,90 @@ class TraccarRepository(private val context: Context) {
         database.deviceDao().insertDevices(cached)
     }
 
+    private suspend fun resolveCanonicalBaseUrl(rawUrl: String): String = withContext(Dispatchers.IO) {
+        val base = if (rawUrl.endsWith("/")) rawUrl else "$rawUrl/"
+        if (!base.startsWith("http://", ignoreCase = true)) return@withContext base
+        try {
+            val probeClient = okhttp3.OkHttpClient.Builder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(5, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            val req = okhttp3.Request.Builder()
+                .url("${base}api/server")
+                .get()
+                .build()
+            probeClient.newCall(req).execute().use { resp ->
+                if (resp.code in listOf(301, 302, 303, 307, 308)) {
+                    val location = resp.header("Location")
+                    if (!location.isNullOrBlank()) {
+                        val parsed = location.toHttpUrlOrNull()
+                        if (parsed != null && parsed.scheme.equals("https", ignoreCase = true)) {
+                            val portPart = if (parsed.port != okhttp3.HttpUrl.defaultPort(parsed.scheme)) ":${parsed.port}" else ""
+                            val upgraded = "${parsed.scheme}://${parsed.host}$portPart/"
+                            Log.d(TAG, "Upgraded server URL from HTTP redirect to HTTPS: $upgraded")
+                            return@withContext upgraded
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "HTTP->HTTPS probe skipped (${e.message}), keeping $base")
+        }
+        base
+    }
+
+    private suspend fun authenticateAgainstServer(
+        serverUrl: String,
+        email: String,
+        password: String
+    ): User {
+        initializeServices(overrideServerUrl = serverUrl)
+        val api = traccarApi ?: throw IllegalStateException("Custom API client uninitialized")
+
+        return try {
+            api.login(email, password)
+        } catch (e: retrofit2.HttpException) {
+            if (e.code() == 401 || e.code() == 400 || e.code() == 415) {
+                Log.w(TAG, "POST /api/session returned ${e.code()} on $serverUrl. Trying Basic Auth on GET /api/session...")
+                try {
+                    val basicAuth = okhttp3.Credentials.basic(email, password, java.nio.charset.StandardCharsets.UTF_8)
+                    api.loginWithBasicAuth(basicAuth)
+                } catch (e2: Exception) {
+                    Log.w(TAG, "GET /api/session Basic Auth failed: ${e2.message}. Trying username parameter...")
+                    try {
+                        api.loginWithUsername(email, password)
+                    } catch (_: Exception) {
+                        throw e
+                    }
+                }
+            } else {
+                throw e
+            }
+        }
+    }
+
     // AUTH ACTIONS
     suspend fun login(server: String, email: String, pass: String): User {
-        sessionManager.serverUrl = server
-        sessionManager.email = email
-        sessionManager.password = pass
-        
-        initializeServices()
+        val cleanServer = server.trim()
+        val cleanEmail = email.trim()
+        // Never trim password: leading/trailing spaces may be intentional characters
+        val rawPass = pass
 
-        return if (isDemo()) {
-            delay(1000) // Simulated network
+        // Clear stale session cookies before authenticating a new session
+        com.example.data.api.TraccarCookieJar.clear()
+
+        return if (cleanServer.equals("DEMO", ignoreCase = true) || cleanServer.isBlank()) {
+            sessionManager.serverUrl = cleanServer
+            sessionManager.email = cleanEmail
+            sessionManager.password = rawPass
+            initializeServices(cleanServer)
+            delay(600) // Simulated network
             val mockUser = User(
                 id = 101L,
                 name = "SaaS Admin Tenant",
-                email = email,
+                email = cleanEmail.ifBlank { "demo@saas.com" },
                 administrator = true,
                 deviceLimit = 50,
                 userLimit = 10
@@ -249,21 +554,55 @@ class TraccarRepository(private val context: Context) {
             sessionManager.userId = mockUser.id
             mockUser
         } else {
-            val api = traccarApi ?: throw IllegalStateException("Custom API client uninitialized")
-            val user = api.login(email, pass)
-            sessionManager.isLoggedIn = true
-            sessionManager.isAdmin = user.administrator
-            sessionManager.userName = user.name
-            sessionManager.userId = user.id
-            
-            // Start real-time stream
-            traccarSocket?.connect()
-            traccarSocket?.startStalenessWatchdog()
-            user
+            pendingCredentials = Pair(cleanEmail, rawPass)
+            try {
+                var activeServer = resolveCanonicalBaseUrl(cleanServer)
+                val user = try {
+                    authenticateAgainstServer(activeServer, cleanEmail, rawPass)
+                } catch (e: retrofit2.HttpException) {
+                    // If plain HTTP returned 401/403 (e.g. proxy redirected POST->GET to HTTPS), retry once on HTTPS
+                    if ((e.code() == 401 || e.code() == 403) && activeServer.startsWith("http://", ignoreCase = true)) {
+                        val httpsCandidate = activeServer.replaceFirst("http://", "https://", ignoreCase = true)
+                        try {
+                            val httpsUser = authenticateAgainstServer(httpsCandidate, cleanEmail, rawPass)
+                            activeServer = httpsCandidate
+                            httpsUser
+                        } catch (_: Exception) {
+                            initializeServices(overrideServerUrl = activeServer)
+                            throw e
+                        }
+                    } else {
+                        throw e
+                    }
+                }
+
+                // Persist credentials & session ONLY after authentication succeeds
+                sessionManager.serverUrl = activeServer
+                sessionManager.email = cleanEmail
+                sessionManager.password = rawPass
+                sessionManager.isLoggedIn = true
+                sessionManager.isAdmin = user.administrator
+                sessionManager.userName = user.name
+                sessionManager.userId = user.id
+                lastSessionVerifiedAt = System.currentTimeMillis()
+
+                // Rebind services to persisted session and start real-time stream & live sync
+                initializeServices(overrideServerUrl = activeServer)
+                traccarSocket?.connect()
+                traccarSocket?.startStalenessWatchdog()
+                startLiveSyncLoop()
+                user
+            } finally {
+                pendingCredentials = null
+            }
         }
     }
 
     fun logout() {
+        liveSyncLoopJob?.cancel()
+        dbFlushJob?.cancel()
+        lastSessionVerifiedAt = 0L
+        lastDeviceMetadataRefreshAt = 0L
         traccarSocket?.disconnect()
         sessionManager.logout()
         com.example.data.api.TraccarCookieJar.clear()
@@ -291,18 +630,18 @@ class TraccarRepository(private val context: Context) {
                     Log.w(TAG, "getDevices(all=true) returned: ${e.message}, falling back to all=null")
                     api.getDevices(all = null)
                 }
-                _realtimeDevices.value = devices
-                
-                // Pull initial positions if available
+                lastDeviceMetadataRefreshAt = System.currentTimeMillis()
+                val mergedDevices = mergePositionsIntoDevices(devices, _realtimePositions.value)
+                _realtimeDevices.value = mergedDevices
+
+                // Pull initial positions if available without regressing newer WebSocket fixes
                 try {
                     val positions = api.getLatestPositions()
-                    val posMap = positions.filter { it.deviceId != null }.associateBy { it.deviceId!! }
-                    _realtimePositions.value = posMap
-                    updateDevicesDatabase(devices, posMap)
+                    applyIncomingPositions(positions, fromLiveSocket = false)
                 } catch (e: Exception) {
                     Log.w(TAG, "Positions sync notice: ${e.message}")
                 }
-                return devices
+                return _realtimeDevices.value.ifEmpty { mergedDevices }
             } catch (e: Exception) {
                 if (e is retrofit2.HttpException && e.code() == 401) {
                     Log.w(TAG, "Remote fetch devices (401 Unauthorized), retrieving from local cache...")
@@ -467,9 +806,14 @@ class TraccarRepository(private val context: Context) {
         from: String,
         to: String,
         daily: Boolean? = null,
-        allowRouteFallback: Boolean = true
+        allowRouteFallback: Boolean = true,
+        deviceIds: List<Long>? = null
     ): List<ReportSummary> {
-        val cacheKey = "${deviceId ?: "all"}:$from:$to:$daily"
+        val cacheKey = if (!deviceIds.isNullOrEmpty()) {
+            "batch:${deviceIds.sorted().joinToString(",")}:$from:$to:$daily"
+        } else {
+            "${deviceId ?: "all"}:$from:$to:$daily"
+        }
         summaryCache.get(cacheKey)?.let { return it }
 
         // Local persistent Room cache check:
@@ -564,7 +908,11 @@ class TraccarRepository(private val context: Context) {
         } else {
             val api = traccarApi ?: return emptyList()
             try {
-                val results = api.getSummaryReport(deviceId = deviceId, from = from, to = to, daily = daily)
+                val results = if (!deviceIds.isNullOrEmpty()) {
+                    api.getSummaryReport(deviceIds = deviceIds, from = from, to = to, daily = daily)
+                } else {
+                    api.getSummaryReport(deviceId = deviceId, from = from, to = to, daily = daily)
+                }
                 if (results.isNotEmpty()) {
                     results
                 } else if (deviceId != null && allowRouteFallback) {
@@ -632,6 +980,94 @@ class TraccarRepository(private val context: Context) {
             }
         }
         return result
+    }
+
+    /**
+     * Diagnostic test function that sends a raw GET request to /api/reports/summary
+     * using repeated 'deviceId' query parameters and prints the full response structure to Logcat,
+     * verifying if your specific Traccar server supports batching or requires individual lookups.
+     */
+    suspend fun testBatchApiCapability(deviceIds: List<Long>): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        if (isDemo()) {
+            val msg = "[DIAGNOSTIC TEST] Demo Mode Active: Server simulated batch success for devices: $deviceIds"
+            Log.d(TAG, msg)
+            return@withContext Pair(true, msg)
+        }
+
+        val serverUrl = sessionManager.serverUrl.trim().let { if (it.endsWith("/")) it else "$it/" }
+        val now = System.currentTimeMillis()
+        val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }
+        val fromUtc = format.format(Date(now - 7 * 86400 * 1000L))
+        val toUtc = format.format(Date(now))
+
+        val urlBuilder = "${serverUrl}api/reports/summary".toHttpUrlOrNull()?.newBuilder()
+            ?: return@withContext Pair(false, "Invalid Server URL: $serverUrl")
+
+        for (id in deviceIds) {
+            urlBuilder.addQueryParameter("deviceId", id.toString())
+        }
+        urlBuilder.addQueryParameter("from", fromUtc)
+        urlBuilder.addQueryParameter("to", toUtc)
+        urlBuilder.addQueryParameter("daily", "false")
+
+        val requestUrl = urlBuilder.build().toString()
+        Log.d(TAG, "=========================================================")
+        Log.d(TAG, "[DIAGNOSTIC TEST] Sending raw GET to: $requestUrl")
+        Log.d(TAG, "=========================================================")
+
+        val client = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+            .cookieJar(com.example.data.api.TraccarCookieJar)
+            .build()
+
+        val reqBuilder = okhttp3.Request.Builder()
+            .url(requestUrl)
+            .header("Accept", "application/json")
+
+        val email = sessionManager.email
+        val pass = sessionManager.password
+        if (email.isNotBlank() && pass.isNotBlank()) {
+            reqBuilder.header("Authorization", okhttp3.Credentials.basic(email, pass))
+        }
+
+        try {
+            val response = client.newCall(reqBuilder.build()).execute()
+            val code = response.code
+            val headers = response.headers.toMultimap()
+            val rawBody = response.body?.string().orEmpty()
+            response.close()
+
+            Log.d(TAG, "[DIAGNOSTIC TEST] Response Code: $code")
+            Log.d(TAG, "[DIAGNOSTIC TEST] Response Headers: $headers")
+            Log.d(TAG, "[DIAGNOSTIC TEST] Response Body Preview: ${rawBody.take(1000)}")
+
+            val isSuccess = code in 200..299
+            val returnedCount = try {
+                val jsonArr = org.json.JSONArray(rawBody)
+                jsonArr.length()
+            } catch (_: Exception) {
+                if (rawBody.trim().startsWith("{")) 1 else 0
+            }
+
+            val summaryMsg = if (isSuccess) {
+                if (returnedCount > 0) {
+                    "Batch API supported! Server returned $returnedCount summaries for ${deviceIds.size} requested devices (HTTP $code)."
+                } else {
+                    "Server responded HTTP $code (Empty array). Devices may have no historical data or server ignored repeated params."
+                }
+            } else {
+                "Server rejected batch request (HTTP $code). Individual device lookup fallback recommended."
+            }
+            Log.d(TAG, "[DIAGNOSTIC TEST] Summary: $summaryMsg")
+            Pair(isSuccess, summaryMsg)
+        } catch (e: Exception) {
+            val err = "Batch API test request failed: ${e.message}"
+            Log.e(TAG, "[DIAGNOSTIC TEST] Error: $err", e)
+            Pair(false, err)
+        }
     }
 
     suspend fun getTripsReport(
@@ -889,48 +1325,89 @@ class TraccarRepository(private val context: Context) {
             list
         } else {
             val api = traccarApi ?: return emptyList()
-            val raw = if (routeReportEndpointUnavailable) {
-                // Already know this server doesn't serve /api/reports/route this session — go straight to positions
-                try {
-                    api.getPositions(deviceId, from, to)
-                } catch (e2: Exception) {
-                    Log.w(TAG, "getPositions (remembered fallback) failed: ${e2.message}")
-                    emptyList()
+            val fromMs = com.example.util.TelemetrySanitizerService.parseUtcIso8601(from)?.time
+            val toMs = com.example.util.TelemetrySanitizerService.parseUtcIso8601(to)?.time
+            val maxSingleWindowMs = 48L * 3600L * 1000L
+            val chunkWindowMs = 24L * 3600L * 1000L
+
+            if (fromMs != null && toMs != null && (toMs - fromMs) > maxSingleWindowMs) {
+                // Chunk multi-day playback queries into 24h slices and simplify each slice immediately
+                val slices = mutableListOf<Pair<String, String>>()
+                var cursor: Long = fromMs
+                while (cursor < toMs) {
+                    val sliceEnd = minOf(cursor + chunkWindowMs, toMs)
+                    slices.add(
+                        com.example.util.TelemetrySanitizerService.formatToUtcIso8601(java.util.Date(cursor)) to
+                            com.example.util.TelemetrySanitizerService.formatToUtcIso8601(java.util.Date(sliceEnd))
+                    )
+                    cursor = sliceEnd
+                }
+                val merged = mutableListOf<Position>()
+                for ((sliceFrom, sliceTo) in slices) {
+                    val rawSlice = fetchRouteWindowRaw(api, deviceId, sliceFrom, sliceTo)
+                    if (rawSlice.isNotEmpty()) {
+                        val sanitizedSlice = withContext(Dispatchers.Default) {
+                            com.example.util.TelemetrySanitizerService.sanitizeRoute(rawSlice, maxPoints = 220)
+                        }
+                        merged.addAll(sanitizedSlice)
+                    }
+                }
+                withContext(Dispatchers.Default) {
+                    com.example.util.PositionSanitizer.sanitize(merged)
                 }
             } else {
-                try {
-                    api.getRouteReport(deviceId, from, to)
-                } catch (e: retrofit2.HttpException) {
-                    if (e.code() == 401 || e.code() == 403 || e.code() == 404) {
-                        routeReportEndpointUnavailable = true
-                        Log.w(TAG, "getRouteReport unavailable (HTTP ${e.code()}); switching to getPositions for this session")
-                        try {
-                            api.getPositions(deviceId, from, to)
-                        } catch (e2: Exception) {
-                            Log.w(TAG, "getPositions fallback failed: ${e2.message}")
-                            emptyList()
-                        }
-                    } else {
-                        Log.w(TAG, "getRouteReport failed with code ${e.code()}: ${e.message}")
-                        emptyList()
-                    }
-                } catch (e: Exception) {
-                    Log.w(TAG, "getRouteHistory error: ${e.message}")
-                    try {
-                        api.getPositions(deviceId, from, to)
-                    } catch (e2: Exception) {
-                        emptyList()
-                    }
+                val raw = fetchRouteWindowRaw(api, deviceId, from, to)
+                withContext(Dispatchers.Default) {
+                    com.example.util.PositionSanitizer.sanitize(raw)
                 }
-            }
-            withContext(Dispatchers.Default) {
-                com.example.util.PositionSanitizer.sanitize(raw)
             }
         }
         if (result.isNotEmpty()) {
             routeCache.put(cacheKey, result)
         }
         return result
+    }
+
+    private suspend fun fetchRouteWindowRaw(
+        api: com.example.data.api.TraccarApi,
+        deviceId: Long,
+        from: String,
+        to: String
+    ): List<Position> {
+        return if (routeReportEndpointUnavailable) {
+            try {
+                api.getPositions(deviceId, from, to)
+            } catch (e2: Exception) {
+                Log.w(TAG, "getPositions (remembered fallback) failed: ${e2.message}")
+                emptyList()
+            }
+        } else {
+            val reportPositions = try {
+                api.getRouteReport(deviceId, from, to)
+            } catch (e: retrofit2.HttpException) {
+                if (e.code() == 401 || e.code() == 403 || e.code() == 404 || e.code() == 405) {
+                    routeReportEndpointUnavailable = true
+                    Log.w(TAG, "getRouteReport unavailable (HTTP ${e.code()}); switching to getPositions for this session")
+                } else {
+                    Log.w(TAG, "getRouteReport failed with code ${e.code()}: ${e.message}; trying getPositions fallback")
+                }
+                emptyList()
+            } catch (e: Exception) {
+                Log.w(TAG, "getRouteHistory report error: ${e.message}; trying getPositions fallback")
+                emptyList()
+            }
+
+            if (reportPositions.isNotEmpty()) {
+                reportPositions
+            } else {
+                try {
+                    api.getPositions(deviceId, from, to)
+                } catch (e2: Exception) {
+                    Log.w(TAG, "getPositions fallback failed: ${e2.message}")
+                    emptyList()
+                }
+            }
+        }
     }
 
     suspend fun getServer(): Server? {
@@ -1151,11 +1628,11 @@ class TraccarRepository(private val context: Context) {
             )
         )
 
-        // Starting positions around San Francisco
-        simulatedPositions[1] = Position(1001, 1, "sim", "2026-06-16T12:00:00Z", "2026-06-16T12:00:00Z", true, 37.7749, -122.4194, 15.0, 48.0, 180.0, "Fell St, San Francisco, CA")
-        simulatedPositions[2] = Position(1002, 2, "sim", "2026-06-16T12:00:00Z", "2026-06-16T12:00:00Z", true, 37.7599, -122.4368, 5.0, 22.0, 90.0, "Castro St, San Francisco, CA")
-        simulatedPositions[3] = Position(1003, 3, "sim", "2026-06-16T12:00:00Z", "2026-06-16T12:00:00Z", true, 37.8024, -122.4058, 0.0, 0.0, 0.0, "The Embarcadero, San Francisco, CA")
-        simulatedPositions[4] = Position(1004, 4, "sim", "2026-06-16T12:00:00Z", "2026-06-16T12:00:00Z", true, 37.7394, -122.4494, 23.0, 31.0, 270.0, "Ocean Ave, San Francisco, CA")
+        // Starting positions around San Francisco with real-time ignition and battery telemetry
+        simulatedPositions[1] = Position(1001, 1, "sim", "2026-06-16T12:00:00Z", "2026-06-16T12:00:00Z", true, 37.7749, -122.4194, 15.0, 48.0, 180.0, "Fell St, San Francisco, CA", attributes = mapOf("ignition" to true, "batteryLevel" to 92, "power" to 12.8))
+        simulatedPositions[2] = Position(1002, 2, "sim", "2026-06-16T12:00:00Z", "2026-06-16T12:00:00Z", true, 37.7599, -122.4368, 5.0, 22.0, 90.0, "Castro St, San Francisco, CA", attributes = mapOf("ignition" to true, "batteryLevel" to 85, "power" to 12.6))
+        simulatedPositions[3] = Position(1003, 3, "sim", "2026-06-16T12:00:00Z", "2026-06-16T12:00:00Z", true, 37.8024, -122.4058, 0.0, 0.0, 0.0, "The Embarcadero, San Francisco, CA", attributes = mapOf("ignition" to false, "batteryLevel" to 42, "power" to 11.9))
+        simulatedPositions[4] = Position(1004, 4, "sim", "2026-06-16T12:00:00Z", "2026-06-16T12:00:00Z", true, 37.7394, -122.4494, 23.0, 31.0, 270.0, "Ocean Ave, San Francisco, CA", attributes = mapOf("ignition" to true, "batteryLevel" to 78, "power" to 12.5))
 
         _realtimePositions.value = simulatedPositions.toMap()
         _realtimeDevices.value = simulatedDevices.toList()
@@ -1175,6 +1652,7 @@ class TraccarRepository(private val context: Context) {
                         val lngDrift = (Random().nextDouble() - 0.5) * 0.0016
                         val newSpeed = (30..75).random().toDouble()
                         val newCourse = (0..359).random().toDouble()
+                        val currentBatt = (last.attributes["batteryLevel"] as? Number)?.toInt() ?: 85
                         
                         val newPos = last.copy(
                             id = last.id + 1,
@@ -1182,7 +1660,13 @@ class TraccarRepository(private val context: Context) {
                             longitude = last.longitude + lngDrift,
                             speed = newSpeed / 1.852, // convert to knots
                             course = newCourse,
-                            deviceTime = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).format(Date())
+                            deviceTime = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).format(Date()),
+                            attributes = mapOf(
+                                "ignition" to true,
+                                "batteryLevel" to currentBatt,
+                                "power" to 12.6,
+                                "motion" to true
+                            )
                         )
                         simulatedPositions[devId] = newPos
                     }
@@ -1198,5 +1682,62 @@ class TraccarRepository(private val context: Context) {
 
     private fun stopSandboxSimulation() {
         isSimulating = false
+    }
+
+    companion object {
+        fun parsePositionTimeMillis(pos: Position?): Long {
+            if (pos == null) return 0L
+            val fixMs = com.example.util.TelemetrySanitizerService.parseUtcIso8601(pos.fixTime)?.time ?: 0L
+            val devMs = com.example.util.TelemetrySanitizerService.parseUtcIso8601(pos.deviceTime)?.time ?: 0L
+            return maxOf(fixMs, devMs)
+        }
+
+        fun isRecentPosition(
+            pos: Position,
+            nowMs: Long = System.currentTimeMillis(),
+            maxAgeMs: Long = 5 * 60_000L
+        ): Boolean {
+            val ts = parsePositionTimeMillis(pos)
+            return ts > 0L && (nowMs - ts) <= maxAgeMs
+        }
+
+        fun shouldAcceptPosition(existing: Position?, incoming: Position): Boolean {
+            if (incoming.latitude !in -90.0..90.0 || incoming.longitude !in -180.0..180.0) {
+                return false
+            }
+            val isIncomingZero = (incoming.latitude == 0.0 && incoming.longitude == 0.0)
+            if (isIncomingZero && existing != null && (existing.latitude != 0.0 || existing.longitude != 0.0)) {
+                return false
+            }
+            if (existing == null) return true
+
+            val existingTime = parsePositionTimeMillis(existing)
+            val incomingTime = parsePositionTimeMillis(incoming)
+
+            if (incomingTime > 0L && existingTime > 0L) {
+                if (incomingTime < existingTime) return false
+                if (incomingTime > existingTime) return true
+            } else if (incomingTime > 0L && existingTime == 0L) {
+                return true
+            }
+
+            if (incoming.id > 0L && existing.id > 0L) {
+                val existingLooksLikeCache = existing.protocol == null && existing.id == existing.deviceId
+                if (!existingLooksLikeCache && incoming.id < existing.id && incomingTime > 0L && existingTime > 0L) {
+                    return false
+                }
+                if (incoming.id > existing.id) return true
+            }
+
+            return incoming.latitude != existing.latitude ||
+                incoming.longitude != existing.longitude ||
+                incoming.speed != existing.speed ||
+                incoming.course != existing.course ||
+                incoming.address != existing.address ||
+                incoming.attributes["ignition"] != existing.attributes["ignition"] ||
+                incoming.attributes["batteryLevel"] != existing.attributes["batteryLevel"] ||
+                incoming.attributes["battery"] != existing.attributes["battery"] ||
+                incoming.attributes["motion"] != existing.attributes["motion"]
+        }
     }
 }

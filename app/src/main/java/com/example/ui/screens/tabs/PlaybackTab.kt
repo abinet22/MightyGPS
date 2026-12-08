@@ -22,6 +22,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -32,8 +33,12 @@ import com.example.data.model.Position
 import com.example.ui.map.MapMarker
 import com.example.ui.map.SlippyMap
 import com.example.ui.screens.components.MapStyleControlLayer
+import com.example.ui.theme.MC
 import com.example.ui.viewmodel.TraccarViewModel
+import com.example.util.TelemetrySanitizerService
 import com.example.util.UnitFormatter
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -47,6 +52,7 @@ fun PlaybackTab(
     routeHistory: List<Position>,
     historyLoading: Boolean,
     selectedDeviceId: Long?,
+    hasPendingCustomPlayback: Boolean = false,
     isPlaybackActive: Boolean,
     onSetPlaybackActive: (Boolean) -> Unit,
     playbackStepIndex: Int,
@@ -90,25 +96,72 @@ fun PlaybackTab(
     var isQueryConfigExpanded by remember(routeHistory.isEmpty()) { mutableStateOf(routeHistory.isEmpty()) }
     val context = LocalContext.current
 
-    // Distance calculation helper
-    val calculateDistance: (Double, Double, Double, Double) -> Double = { lat1, lon1, lat2, lon2 ->
-        com.example.util.GeofenceUtils.calculateDistanceMeters(lat1, lon1, lat2, lon2) / 1000.0
+    val activeDevicesList = remember(devices, cachedDevices) {
+        if (devices.isNotEmpty()) devices else cachedDevices.map { cached ->
+            Device(id = cached.id, name = cached.name, uniqueId = cached.uniqueId, status = cached.status, lastUpdate = cached.lastUpdate, category = cached.category)
+        }
     }
 
-    // Precompute prefix-sum distances once per route load, instead of O(n) work per scrub frame (was O(n^2) total)
-    val cumulativeDistancePrefix: DoubleArray = remember(routeHistory) {
-        val prefix = DoubleArray(routeHistory.size)
-        for (i in 1 until routeHistory.size) {
-            val p1 = routeHistory[i - 1]
-            val p2 = routeHistory[i]
-            prefix[i] = prefix[i - 1] + calculateDistance(p1.latitude, p1.longitude, p2.latitude, p2.longitude)
+    LaunchedEffect(selectedDeviceId, activeDevicesList) {
+        if (playbackSelectedDeviceId == null && activeDevicesList.isNotEmpty()) {
+            playbackSelectedDeviceId = activeDevicesList.first().id
         }
-        prefix
+    }
+
+    val fetchQuickRangeForDevice: (Long, String) -> Unit = { devId, rangeKey ->
+        onSetPlaybackActive(false)
+        onSetPlaybackStepIndex(0)
+        val now = Date()
+        val fromTime = when (rangeKey) {
+            "1h" -> Date(now.time - 1 * 60 * 60 * 1000L)
+            "6h" -> Date(now.time - 6 * 60 * 60 * 1000L)
+            "12h" -> Date(now.time - 12 * 60 * 60 * 1000L)
+            "24h" -> Date(now.time - 24 * 60 * 60 * 1000L)
+            "Today" -> Calendar.getInstance().apply {
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }.time
+            "Yesterday" -> Calendar.getInstance().apply {
+                add(Calendar.DAY_OF_YEAR, -1)
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }.time
+            else -> Date(now.time - 12 * 60 * 60 * 1000L)
+        }
+        viewModel.loadPlaybackHistoryRange(devId, fromTime, now)
+    }
+
+    var hasAutoFetchedOnOpen by remember(playbackSelectedDeviceId) { mutableStateOf(false) }
+    LaunchedEffect(playbackSelectedDeviceId, hasPendingCustomPlayback) {
+        val devId = playbackSelectedDeviceId ?: return@LaunchedEffect
+        if (!hasAutoFetchedOnOpen && !hasPendingCustomPlayback && playbackRangeMode == "Predefined" && routeHistory.isEmpty() && !historyLoading) {
+            hasAutoFetchedOnOpen = true
+            fetchQuickRangeForDevice(devId, predefinedRange)
+        }
+    }
+
+    // Offload O(n) distance & speed metric calculations off the main UI thread
+    val routeMetrics by produceState(initialValue = TelemetrySanitizerService.RouteMetrics(), routeHistory) {
+        value = if (routeHistory.isEmpty()) {
+            TelemetrySanitizerService.RouteMetrics()
+        } else {
+            withContext(Dispatchers.Default) {
+                TelemetrySanitizerService.computeRouteMetrics(routeHistory)
+            }
+        }
     }
 
     val calculateCumulativeDistance: (List<Position>, Int) -> Double = { trail, endIndex ->
-        val limit = endIndex.coerceIn(0, trail.size - 1)
-        cumulativeDistancePrefix.getOrElse(limit) { 0.0 }
+        if (trail.isEmpty()) {
+            0.0
+        } else {
+            val limit = endIndex.coerceIn(0, trail.size - 1)
+            routeMetrics.cumulativeDistanceKm.getOrElse(limit) { 0.0 }
+        }
     }
 
     // Date and Time picker triggers
@@ -164,9 +217,26 @@ fun PlaybackTab(
         timePickerDialog.show()
     }
 
-    var playbackMapLat by remember { mutableStateOf(8.7832) }
-    var playbackMapLng by remember { mutableStateOf(38.7405) }
-    var playbackMapZoom by remember { mutableStateOf(6f) }
+    val realtimePositions by viewModel.realtimePositions.collectAsState()
+    val selectedLivePosition = playbackSelectedDeviceId?.let { realtimePositions[it] }
+        ?.takeIf { !it.latitude.isNaN() && !it.longitude.isNaN() && it.latitude != 0.0 && it.longitude != 0.0 }
+
+    var playbackMapLat by remember { mutableStateOf(selectedLivePosition?.latitude ?: 8.7832) }
+    var playbackMapLng by remember { mutableStateOf(selectedLivePosition?.longitude ?: 38.7405) }
+    var playbackMapZoom by remember { mutableStateOf(if (selectedLivePosition != null) 15.5f else 6f) }
+    var playbackFocusTrigger by remember { mutableStateOf(0) }
+    var playbackFitRouteTrigger by remember { mutableStateOf(0) }
+
+    // Center on live vehicle coordinate while waiting for route history to load
+    LaunchedEffect(playbackSelectedDeviceId, selectedLivePosition?.latitude, selectedLivePosition?.longitude, routeHistory.isEmpty()) {
+        if (routeHistory.isEmpty() && selectedLivePosition != null) {
+            playbackMapLat = selectedLivePosition.latitude
+            playbackMapLng = selectedLivePosition.longitude
+            if (playbackMapZoom < 12f) {
+                playbackMapZoom = 15.5f
+            }
+        }
+    }
 
     // Auto-fit camera bounds when route history is fetched
     LaunchedEffect(routeHistory) {
@@ -260,26 +330,30 @@ fun PlaybackTab(
                     val rangeLabel = if (playbackRangeMode == "Predefined") {
                         "Period: $predefinedRange • ${routeHistory.size} crumbs"
                     } else {
-                        val df = SimpleDateFormat("MMM dd HH:mm", Locale.getDefault())
-                        "${df.format(customStartCalendar.time)} - ${df.format(customEndCalendar.time)}"
+                        "${TelemetrySanitizerService.formatCustomRangeLabel(customStartCalendar.timeInMillis, customEndCalendar.timeInMillis)} • ${routeHistory.size} crumbs"
                     }
                     Text(
                         text = rangeLabel,
-                        color = Color(0xFF10B981),
+                        color = MC.StatusOnline,
                         style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.Medium
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
 
                     Button(
                         onClick = { isQueryConfigExpanded = true },
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2563EB)),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                        modifier = Modifier.height(24.dp),
-                        shape = RoundedCornerShape(12.dp)
+                        colors = ButtonDefaults.buttonColors(containerColor = MC.AccentPrimary),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("playback_change_range_button"),
+                        shape = RoundedCornerShape(10.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(10.dp), tint = Color.White)
-                            Spacer(modifier = Modifier.width(3.dp))
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color.White)
+                            Spacer(modifier = Modifier.width(4.dp))
                             Text("Change", style = MaterialTheme.typography.labelSmall, color = Color.White, fontWeight = FontWeight.Bold)
                         }
                     }
@@ -437,32 +511,45 @@ fun PlaybackTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Period Mode:", color = Color.Gray, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                        Text("Period Mode:", color = MC.TextSecondary, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                         Row(
                             modifier = Modifier
-                                .background(Color(0xFF1E293B), RoundedCornerShape(12.dp))
-                                .padding(2.dp)
+                                .background(MC.Surface2, RoundedCornerShape(12.dp))
+                                .padding(3.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Box(
                                 modifier = Modifier
+                                    .defaultMinSize(minWidth = 68.dp, minHeight = 48.dp)
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(if (playbackRangeMode == "Predefined") Color(0xFF3B82F6) else Color.Transparent)
+                                    .background(if (playbackRangeMode == "Predefined") MC.AccentPrimary else Color.Transparent)
                                     .clickable { onSetPlaybackRangeMode("Predefined") }
-                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    .testTag("playback_mode_quick")
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
                             ) {
                                 Text("Quick", color = Color.White, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                             }
                             Box(
                                 modifier = Modifier
+                                    .defaultMinSize(minWidth = 68.dp, minHeight = 48.dp)
                                     .clip(RoundedCornerShape(10.dp))
-                                    .background(if (playbackRangeMode == "Custom") Color(0xFF3B82F6) else Color.Transparent)
+                                    .background(if (playbackRangeMode == "Custom") MC.AccentPrimary else Color.Transparent)
                                     .clickable { onSetPlaybackRangeMode("Custom") }
-                                    .padding(horizontal = 8.dp, vertical = 3.dp)
+                                    .testTag("playback_mode_custom")
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
                             ) {
                                 Text("Custom", color = Color.White, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
                             }
                         }
                     }
+
+                    val isCustomRangeValid = playbackRangeMode != "Custom" ||
+                        TelemetrySanitizerService.isValidCustomRange(
+                            customStartCalendar.timeInMillis,
+                            customEndCalendar.timeInMillis
+                        )
 
                     if (playbackRangeMode == "Predefined") {
                         Row(
@@ -475,71 +562,121 @@ fun PlaybackTab(
                                 Box(
                                     modifier = Modifier
                                         .weight(1f)
+                                        .defaultMinSize(minHeight = 48.dp)
                                         .background(
-                                            color = if (isRangeSelected) Color(0xFF3B82F6) else Color(0xFF1E293B),
-                                            shape = RoundedCornerShape(6.dp)
+                                            color = if (isRangeSelected) MC.AccentPrimary else MC.Surface2,
+                                            shape = RoundedCornerShape(8.dp)
                                         )
-                                        .clickable { onSetPredefinedRange(range) }
-                                        .padding(vertical = 4.dp),
+                                        .clickable(enabled = !historyLoading) {
+                                            onSetPredefinedRange(range)
+                                            playbackSelectedDeviceId?.let { devId ->
+                                                fetchQuickRangeForDevice(devId, range)
+                                            }
+                                        }
+                                        .padding(vertical = 6.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text(range, color = Color.White, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                    Text(range, color = Color.White, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1)
                                 }
                             }
                         }
                     } else {
-                        // Custom Range Pickers
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("From:", color = Color.Gray, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Button(
+                        val dateDisplayFmt = remember { SimpleDateFormat("MMM dd, yyyy", Locale.US) }
+                        val timeDisplayFmt = remember { SimpleDateFormat("HH:mm", Locale.US) }
+
+                        // Custom Start Date & Time Pickers
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Start Date & Time", color = MC.TextSecondary, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
                                     onClick = { selectDate(true) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E293B)),
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                    modifier = Modifier.height(24.dp),
-                                    shape = RoundedCornerShape(4.dp)
+                                    border = BorderStroke(1.dp, MC.Surface3),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .weight(1.4f)
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("playback_start_date_button"),
+                                    shape = RoundedCornerShape(8.dp)
                                 ) {
-                                    Text(SimpleDateFormat("yyyy-MM-dd", Locale.US).format(customStartCalendar.time), style = MaterialTheme.typography.labelSmall, color = Color.White)
+                                    Icon(Icons.Default.DateRange, contentDescription = "Select start date", tint = MC.AccentPrimary, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(dateDisplayFmt.format(customStartCalendar.time), style = MaterialTheme.typography.labelMedium, color = Color.White, maxLines = 1)
                                 }
-                                Button(
+                                OutlinedButton(
                                     onClick = { selectTime(true) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E293B)),
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                    modifier = Modifier.height(24.dp),
-                                    shape = RoundedCornerShape(4.dp)
+                                    border = BorderStroke(1.dp, MC.Surface3),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("playback_start_time_button"),
+                                    shape = RoundedCornerShape(8.dp)
                                 ) {
-                                    Text(SimpleDateFormat("HH:mm", Locale.US).format(customStartCalendar.time), style = MaterialTheme.typography.labelSmall, color = Color.White)
+                                    Icon(Icons.Default.AccessTime, contentDescription = "Select start time", tint = MC.AccentPrimary, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(timeDisplayFmt.format(customStartCalendar.time), style = MaterialTheme.typography.labelMedium, color = Color.White, maxLines = 1)
                                 }
                             }
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("To:", color = Color.Gray, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Button(
+
+                        // Custom End Date & Time Pickers
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("End Date & Time", color = MC.TextSecondary, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
                                     onClick = { selectDate(false) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E293B)),
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                    modifier = Modifier.height(24.dp),
-                                    shape = RoundedCornerShape(4.dp)
+                                    border = BorderStroke(1.dp, MC.Surface3),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .weight(1.4f)
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("playback_end_date_button"),
+                                    shape = RoundedCornerShape(8.dp)
                                 ) {
-                                    Text(SimpleDateFormat("yyyy-MM-dd", Locale.US).format(customEndCalendar.time), style = MaterialTheme.typography.labelSmall, color = Color.White)
+                                    Icon(Icons.Default.DateRange, contentDescription = "Select end date", tint = MC.StatusOnline, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(dateDisplayFmt.format(customEndCalendar.time), style = MaterialTheme.typography.labelMedium, color = Color.White, maxLines = 1)
                                 }
-                                Button(
+                                OutlinedButton(
                                     onClick = { selectTime(false) },
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1E293B)),
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp),
-                                    modifier = Modifier.height(24.dp),
-                                    shape = RoundedCornerShape(4.dp)
+                                    border = BorderStroke(1.dp, MC.Surface3),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("playback_end_time_button"),
+                                    shape = RoundedCornerShape(8.dp)
                                 ) {
-                                    Text(SimpleDateFormat("HH:mm", Locale.US).format(customEndCalendar.time), style = MaterialTheme.typography.labelSmall, color = Color.White)
+                                    Icon(Icons.Default.AccessTime, contentDescription = "Select end time", tint = MC.StatusOnline, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(timeDisplayFmt.format(customEndCalendar.time), style = MaterialTheme.typography.labelMedium, color = Color.White, maxLines = 1)
+                                }
+                            }
+                        }
+
+                        if (!isCustomRangeValid) {
+                            Surface(
+                                color = MC.StatusOffline.copy(alpha = 0.16f),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(Icons.Default.Warning, contentDescription = "Invalid range warning", tint = MC.StatusOffline, modifier = Modifier.size(15.dp))
+                                    Text(
+                                        text = "End date and time must be after start date and time.",
+                                        color = MC.StatusOffline,
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
                                 }
                             }
                         }
@@ -548,56 +685,31 @@ fun PlaybackTab(
                     // Fetch Action Button
                     Button(
                         onClick = {
-                            onSetPlaybackActive(false)
-                            onSetPlaybackStepIndex(0)
-                            val fromTime: Date
-                            val toTime: Date
-                            if (playbackRangeMode == "Predefined") {
-                                val now = Date()
-                                toTime = now
-                                fromTime = when (predefinedRange) {
-                                    "1h" -> Date(now.time - 1 * 60 * 60 * 1000L)
-                                    "6h" -> Date(now.time - 6 * 60 * 60 * 1000L)
-                                    "12h" -> Date(now.time - 12 * 60 * 60 * 1000L)
-                                    "24h" -> Date(now.time - 24 * 60 * 60 * 1000L)
-                                    "Today" -> {
-                                        Calendar.getInstance().apply {
-                                            set(Calendar.HOUR_OF_DAY, 0)
-                                            set(Calendar.MINUTE, 0)
-                                            set(Calendar.SECOND, 0)
-                                            set(Calendar.MILLISECOND, 0)
-                                        }.time
-                                    }
-                                    "Yesterday" -> {
-                                        Calendar.getInstance().apply {
-                                            add(Calendar.DAY_OF_YEAR, -1)
-                                            set(Calendar.HOUR_OF_DAY, 0)
-                                            set(Calendar.MINUTE, 0)
-                                            set(Calendar.SECOND, 0)
-                                            set(Calendar.MILLISECOND, 0)
-                                        }.time
-                                    }
-                                    else -> Date(now.time - 12 * 60 * 60 * 1000L)
-                                }
-                            } else {
-                                fromTime = customStartCalendar.time
-                                toTime = customEndCalendar.time
-                            }
-
                             playbackSelectedDeviceId?.let { id ->
-                                viewModel.loadPlaybackHistoryRange(id, fromTime, toTime)
+                                if (playbackRangeMode == "Predefined") {
+                                    fetchQuickRangeForDevice(id, predefinedRange)
+                                } else {
+                                    onSetPlaybackActive(false)
+                                    onSetPlaybackStepIndex(0)
+                                    viewModel.loadPlaybackHistoryRange(id, customStartCalendar.time, customEndCalendar.time)
+                                }
                             }
                         },
-                        enabled = playbackSelectedDeviceId != null && !historyLoading,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981)),
+                        enabled = playbackSelectedDeviceId != null && !historyLoading && isCustomRangeValid,
+                        colors = ButtonDefaults.buttonColors(containerColor = MC.StatusOnline),
                         shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.fillMaxWidth().height(34.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("playback_fetch_button")
                     ) {
                         if (historyLoading) {
-                            CircularProgressIndicator(modifier = Modifier.size(14.dp), color = Color.White, strokeWidth = 2.dp)
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Loading Historical Coordinates...", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
                         } else {
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(13.dp))
+                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text("Fetch & Stream Route History", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
                             }
@@ -607,92 +719,139 @@ fun PlaybackTab(
             }
         }
 
-        // 2. Main Interactive Map & Playback View (Larger Map, Bottom Controller, Speed Profile Only)
-        if (routeHistory.isNotEmpty() && playbackSelectedDeviceId != null) {
-            val currentPoint = routeHistory.getOrNull(playbackStepIndex) ?: routeHistory.first()
-            val playLat = if (animatedPlaybackLat != null) animatedPlaybackLat else currentPoint.latitude
-            val playLng = if (animatedPlaybackLng != null) animatedPlaybackLng else currentPoint.longitude
-            val playCourse = if (animatedPlaybackCourse != null) animatedPlaybackCourse else currentPoint.course.toFloat()
-            val deviceName = devices.find { it.id == playbackSelectedDeviceId }?.name
-                ?: cachedDevices.find { it.id == playbackSelectedDeviceId }?.name
-                ?: "Playback Unit"
+        // 2. Main Interactive Map & Playback View (Always mount GoogleMap early so SDK initializes in parallel with API fetches)
+        val activePlaybackDeviceId = playbackSelectedDeviceId
+        val hasRoute = routeHistory.isNotEmpty() && activePlaybackDeviceId != null
+        val currentPoint = routeHistory.getOrNull(playbackStepIndex) ?: routeHistory.firstOrNull()
+        val playLat = if (hasRoute && currentPoint != null) {
+            animatedPlaybackLat ?: currentPoint.latitude
+        } else {
+            selectedLivePosition?.latitude ?: playbackMapLat
+        }
+        val playLng = if (hasRoute && currentPoint != null) {
+            animatedPlaybackLng ?: currentPoint.longitude
+        } else {
+            selectedLivePosition?.longitude ?: playbackMapLng
+        }
+        val playCourse = if (hasRoute && currentPoint != null) {
+            animatedPlaybackCourse ?: currentPoint.course.toFloat()
+        } else {
+            selectedLivePosition?.course?.toFloat() ?: 0f
+        }
+        val deviceName = activePlaybackDeviceId?.let { devId ->
+            devices.find { it.id == devId }?.name
+                ?: cachedDevices.find { it.id == devId }?.name
+        } ?: "Playback Unit"
 
-            Column(
+        val mapMarkers = remember(hasRoute, activePlaybackDeviceId, currentPoint, selectedLivePosition, playLat, playLng, playCourse, deviceName) {
+            when {
+                hasRoute && currentPoint != null && activePlaybackDeviceId != null -> listOf(
+                    MapMarker(
+                        id = 99999 + activePlaybackDeviceId,
+                        name = deviceName,
+                        latitude = playLat,
+                        longitude = playLng,
+                        course = playCourse,
+                        status = "online",
+                        speedKmh = currentPoint.speedKmh,
+                        altitude = currentPoint.altitude,
+                        lastUpdate = currentPoint.deviceTime,
+                        address = currentPoint.address,
+                        accuracy = currentPoint.accuracy
+                    )
+                )
+                !hasRoute && selectedLivePosition != null && activePlaybackDeviceId != null -> listOf(
+                    MapMarker(
+                        id = activePlaybackDeviceId,
+                        name = deviceName,
+                        latitude = selectedLivePosition.latitude,
+                        longitude = selectedLivePosition.longitude,
+                        course = selectedLivePosition.course.toFloat(),
+                        status = if (selectedLivePosition.speedKmh > 1.0) "online" else "idle",
+                        speedKmh = selectedLivePosition.speedKmh,
+                        altitude = selectedLivePosition.altitude,
+                        lastUpdate = selectedLivePosition.deviceTime,
+                        address = selectedLivePosition.address,
+                        accuracy = selectedLivePosition.accuracy
+                    )
+                )
+                else -> emptyList()
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            // Upper portion: SlippyMap (Mounted immediately so Maps never cold-starts after coordinates arrive)
+            Box(
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(12.dp))
             ) {
-                // Upper portion: SlippyMap (Larger map occupying main space)
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(12.dp))
-                ) {
-                    LaunchedEffect(playbackStepIndex, isCameraFollowLocked, isPlaybackActive) {
-                        if (isCameraFollowLocked || isPlaybackActive) {
-                            playbackMapLat = playLat
-                            playbackMapLng = playLng
-                            if (playbackMapZoom < 17.0f) {
-                                playbackMapZoom = 17.5f
-                            }
+                LaunchedEffect(hasRoute, playbackStepIndex, isCameraFollowLocked, isPlaybackActive) {
+                    if (hasRoute && (isCameraFollowLocked || isPlaybackActive)) {
+                        playbackMapLat = playLat
+                        playbackMapLng = playLng
+                        if (playbackMapZoom < 15.5f) {
+                            playbackMapZoom = 17.2f
                         }
                     }
+                }
 
-                    SlippyMap(
-                        modifier = Modifier.fillMaxSize(),
-                        initialCenterLat = playbackMapLat,
-                        initialCenterLng = playbackMapLng,
-                        initialZoom = playbackMapZoom,
-                        recenterTriggerKey = if (isCameraFollowLocked || isPlaybackActive) playbackStepIndex else null,
-                        onViewportChanged = { lat, lng, zm ->
-                            if (!isCameraFollowLocked && !isPlaybackActive) {
-                                playbackMapLat = lat
-                                playbackMapLng = lng
-                                playbackMapZoom = zm
-                            }
-                        },
-                        markers = listOf(
-                            MapMarker(
-                                id = 99999 + playbackSelectedDeviceId!!,
-                                name = deviceName,
-                                latitude = playLat,
-                                longitude = playLng,
-                                course = playCourse,
-                                status = "online",
-                                speedKmh = currentPoint.speedKmh,
-                                altitude = currentPoint.altitude,
-                                lastUpdate = currentPoint.deviceTime,
-                                address = currentPoint.address,
-                                accuracy = currentPoint.accuracy
-                            )
-                        ),
-                        routePath = routeHistory,
-                        playbackStepIndex = playbackStepIndex,
-                        selectedMarkerId = 99999 + playbackSelectedDeviceId!!,
-                        isDarkMode = true,
-                        mapStyle = mapProviderStyle,
-                        markerLabelType = markerLabelStyle,
-                        markerIconStyle = markerIconStyle,
-                        customIconUri = customIconUri,
-                        geofences = emptyList(),
-                        colorMoving = colorMoving,
-                        colorIdle = colorIdle,
-                        colorOffline = colorOffline,
-                        markerTriggerMode = markerTriggerMode,
-                        infoCardFields = infoCardFields
-                    )
+                SlippyMap(
+                    modifier = Modifier.fillMaxSize(),
+                    initialCenterLat = playbackMapLat,
+                    initialCenterLng = playbackMapLng,
+                    initialZoom = playbackMapZoom,
+                    recenterTriggerKey = if (hasRoute && isCameraFollowLocked) playbackStepIndex else null,
+                    focusZoom = playbackMapZoom,
+                    forceFocusTrigger = playbackFocusTrigger,
+                    fitRouteTrigger = playbackFitRouteTrigger,
+                    isPlaybackPlaying = isPlaybackActive,
+                    onViewportChanged = { lat, lng, zm ->
+                        if (!isCameraFollowLocked && !isPlaybackActive) {
+                            playbackMapLat = lat
+                            playbackMapLng = lng
+                            playbackMapZoom = zm
+                        }
+                    },
+                    onUserInteraction = {
+                        onSetCameraFollowLocked(false)
+                    },
+                    markers = mapMarkers,
+                    routePath = routeHistory,
+                    playbackStepIndex = if (hasRoute) playbackStepIndex else -1,
+                    animatedPlaybackLat = if (hasRoute) animatedPlaybackLat else null,
+                    animatedPlaybackLng = if (hasRoute) animatedPlaybackLng else null,
+                    animatedPlaybackCourse = if (hasRoute) animatedPlaybackCourse else null,
+                    selectedMarkerId = if (hasRoute && activePlaybackDeviceId != null) 99999 + activePlaybackDeviceId else activePlaybackDeviceId,
+                    isDarkMode = true,
+                    mapStyle = mapProviderStyle,
+                    markerLabelType = markerLabelStyle,
+                    markerIconStyle = markerIconStyle,
+                    customIconUri = customIconUri,
+                    geofences = emptyList(),
+                    colorMoving = colorMoving,
+                    colorIdle = colorIdle,
+                    colorOffline = colorOffline,
+                    markerTriggerMode = markerTriggerMode,
+                    infoCardFields = infoCardFields
+                )
 
-                    MapStyleControlLayer(
-                        mapProviderStyle = mapProviderStyle,
-                        onStyleSelected = { viewModel.setMapProviderStyle(it) },
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(6.dp)
-                    )
+                MapStyleControlLayer(
+                    mapProviderStyle = mapProviderStyle,
+                    onStyleSelected = { viewModel.setMapProviderStyle(it) },
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                )
 
+                if (hasRoute) {
                     // Camera & Location HUD overlay
                     Row(
                         modifier = Modifier
@@ -710,6 +869,7 @@ fun PlaybackTab(
                                     playbackMapLng = playLng
                                     playbackMapZoom = 18.0f
                                     onSetCameraFollowLocked(true)
+                                    playbackFocusTrigger++
                                 }
                                 .padding(horizontal = 6.dp, vertical = 3.dp)
                         ) {
@@ -725,13 +885,8 @@ fun PlaybackTab(
                             modifier = Modifier
                                 .background(Color(0xCC0F172A), RoundedCornerShape(6.dp))
                                 .clickable {
-                                    val bounds = com.example.ui.map.calculatePositionBoundsFit(routeHistory)
-                                    if (bounds != null) {
-                                        playbackMapLat = bounds.first
-                                        playbackMapLng = bounds.second
-                                        playbackMapZoom = bounds.third
-                                        onSetCameraFollowLocked(false)
-                                    }
+                                    onSetCameraFollowLocked(false)
+                                    playbackFitRouteTrigger++
                                 }
                                 .padding(horizontal = 6.dp, vertical = 3.dp)
                         ) {
@@ -746,7 +901,16 @@ fun PlaybackTab(
                         Box(
                             modifier = Modifier
                                 .background(if (isCameraFollowLocked) Color(0xCC2563EB) else Color(0xCC0F172A), RoundedCornerShape(6.dp))
-                                .clickable { onSetCameraFollowLocked(!isCameraFollowLocked) }
+                                .clickable {
+                                    val nextLock = !isCameraFollowLocked
+                                    onSetCameraFollowLocked(nextLock)
+                                    if (nextLock) {
+                                        playbackMapLat = playLat
+                                        playbackMapLng = playLng
+                                        if (playbackMapZoom < 15.5f) playbackMapZoom = 17.2f
+                                        playbackFocusTrigger++
+                                    }
+                                }
                                 .padding(horizontal = 6.dp, vertical = 3.dp)
                         ) {
                             Text(
@@ -770,12 +934,13 @@ fun PlaybackTab(
                                 .size(28.dp)
                                 .background(Color(0xDD0F172A), RoundedCornerShape(6.dp))
                                 .border(1.dp, Color(0xFF334155), RoundedCornerShape(6.dp))
-                            .clickable {
-                                playbackMapLat = playLat
-                                playbackMapLng = playLng
-                                playbackMapZoom = (playbackMapZoom + 1f).coerceAtMost(18.0f)
-                                onSetCameraFollowLocked(true)
-                            },
+                                .clickable {
+                                    playbackMapLat = playLat
+                                    playbackMapLng = playLng
+                                    playbackMapZoom = (playbackMapZoom + 1f).coerceAtMost(19.0f)
+                                    onSetCameraFollowLocked(true)
+                                    playbackFocusTrigger++
+                                },
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(Icons.Default.Add, contentDescription = "Zoom In", tint = Color.White, modifier = Modifier.size(16.dp))
@@ -786,16 +951,78 @@ fun PlaybackTab(
                                 .size(28.dp)
                                 .background(Color(0xDD0F172A), RoundedCornerShape(6.dp))
                                 .border(1.dp, Color(0xFF334155), RoundedCornerShape(6.dp))
-                            .clickable {
-                                playbackMapZoom = (playbackMapZoom - 1f).coerceAtLeast(4.0f)
-                            },
+                                .clickable {
+                                    playbackMapLat = playLat
+                                    playbackMapLng = playLng
+                                    playbackMapZoom = (playbackMapZoom - 1f).coerceAtLeast(4.0f)
+                                    onSetCameraFollowLocked(true)
+                                    playbackFocusTrigger++
+                                },
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(Icons.Default.Remove, contentDescription = "Zoom Out", tint = Color.White, modifier = Modifier.size(16.dp))
                         }
                     }
+                } else {
+                    // Non-blocking route query status banner at bottom of map
+                    Surface(
+                        color = Color(0xE60F172A),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Color(0xFF334155)),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(10.dp)
+                            .fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                if (historyLoading) {
+                                    CircularProgressIndicator(
+                                        color = MC.StatusOnline,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Route,
+                                        contentDescription = null,
+                                        tint = MC.AccentPrimary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Text(
+                                    text = when {
+                                        historyLoading -> "Streaming historical route coordinates..."
+                                        !isQueryConfigExpanded -> "No telemetry history loaded. Tap 'Filter' above."
+                                        playbackRangeMode == "Custom" -> "Pick your Start & End date/time above, then tap 'Fetch & Stream Route History'."
+                                        else -> "Choose a vehicle and time range above to play back its historical route."
+                                    },
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            if (historyLoading) {
+                                LinearProgressIndicator(
+                                    color = MC.StatusOnline,
+                                    trackColor = Color(0xFF1E293B),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(3.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                )
+                            }
+                        }
+                    }
                 }
+            }
 
+            if (hasRoute && currentPoint != null) {
                 // Lower portion: Player Scrubbing Controller Deck
                 Card(
                     colors = CardDefaults.cardColors(containerColor = Color(0x990F172A)),
@@ -811,14 +1038,12 @@ fun PlaybackTab(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column {
-                                val timeStr = currentPoint.deviceTime ?: "No Timestamp"
-                                val formattedTime = if (timeStr.contains("T")) {
-                                    timeStr.substringBefore("Z").replace("T", " ")
-                                } else {
-                                    timeStr
-                                }
+                                val formattedTime = TelemetrySanitizerService.formatIsoToLocalDisplay(
+                                    currentPoint.fixTime ?: currentPoint.deviceTime,
+                                    "yyyy-MM-dd HH:mm:ss"
+                                )
                                 Text(
-                                    text = formattedTime,
+                                    text = if (formattedTime == "N/A") "No Timestamp" else formattedTime,
                                     color = Color.White,
                                     style = MaterialTheme.typography.bodySmall,
                                     fontWeight = FontWeight.ExtraBold
@@ -973,7 +1198,7 @@ fun PlaybackTab(
                             ) {
                                 listOf(1, 2, 5, 10, 20, 50).forEach { s ->
                                     val active = playbackSpeedMultiplier == s
-                                     Box(
+                                    Box(
                                         modifier = Modifier
                                             .background(
                                                 color = if (active) Color(0xFF10B981) else Color(0xFF1E293B),
@@ -990,11 +1215,11 @@ fun PlaybackTab(
                     }
                 }
 
-                // Speed Profile Analytics Card (Only Speed Profile tab kept, Trip Summary & Trail Logs removed)
-                val maxSpd = remember(routeHistory) { routeHistory.maxOfOrNull { it.speedKmh } ?: 0.0 }
-                val avgSpd = remember(routeHistory) { if (routeHistory.isNotEmpty()) routeHistory.map { it.speedKmh }.average() else 0.0 }
-                val stoppedCount = remember(routeHistory) { routeHistory.count { it.speedKmh < 3.0 } }
-                val highSpeedCount = remember(routeHistory) { routeHistory.count { it.speedKmh > 80.0 } }
+                // Speed Profile Analytics Card
+                val maxSpd = routeMetrics.maxSpeedKmh
+                val avgSpd = routeMetrics.avgSpeedKmh
+                val stoppedCount = routeMetrics.stopCount
+                val highSpeedCount = routeMetrics.highSpeedCount
 
                 Card(
                     colors = CardDefaults.cardColors(containerColor = Color(0x990F172A)),
@@ -1054,13 +1279,6 @@ fun PlaybackTab(
                         }
                     }
                 }
-            }
-        } else if (!isQueryConfigExpanded) {
-            Box(
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                contentAlignment = Alignment.Center
-            ) {
-                Text("No telemetry history currently loaded. Tap 'Query' above.", color = Color.Gray, style = MaterialTheme.typography.bodySmall)
             }
         }
     }

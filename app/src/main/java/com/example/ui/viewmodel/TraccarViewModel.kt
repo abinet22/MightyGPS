@@ -78,6 +78,8 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
         }
         try {
             return block()
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Log.e(TAG, "Error during synchronization ($taskName): ${e.message}", e)
             val cleanMsg = e.message ?: "Check server & internet connectivity"
@@ -602,6 +604,13 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         startGeofenceMonitoring()
+        viewModelScope.launch {
+            repository.realtimeDevices.collect { updatedList ->
+                if (updatedList.isNotEmpty()) {
+                    _devices.value = updatedList
+                }
+            }
+        }
         if (sessionManager.isLoggedIn) {
             _authUIState.value = AuthUIState.Success(
                 User(
@@ -621,6 +630,17 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
 
     fun triggerFeedback(message: String) {
         _feedbackMessage.value = message
+    }
+
+    fun setLiveForegroundActive(active: Boolean) {
+        repository.setLiveForegroundActive(active)
+    }
+
+    fun syncLiveNow() {
+        if (!sessionManager.isLoggedIn) return
+        viewModelScope.launch {
+            repository.syncLiveNow()
+        }
     }
 
     fun selectDevice(deviceId: Long?) {
@@ -726,7 +746,20 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    fun clearAuthError() {
+        if (_authUIState.value is AuthUIState.Error) {
+            _authUIState.value = AuthUIState.Idle
+        }
+    }
+
     fun submitLogin(server: String, email: String, pass: String) {
+        if (_authUIState.value == AuthUIState.Loading) return
+        val cleanEmail = email.trim()
+        if (cleanEmail.isBlank() || pass.isEmpty()) {
+            _authUIState.value = AuthUIState.Error("Please enter both your email and password.")
+            return
+        }
+
         viewModelScope.launch {
             _authUIState.value = AuthUIState.Loading
             try {
@@ -737,13 +770,27 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
                     else -> server.trim()
                 }
 
-                val user = repository.login(normalizedServer, email, pass)
+                val user = repository.login(normalizedServer, cleanEmail, pass)
                 _authUIState.value = AuthUIState.Success(user)
                 _feedbackMessage.value = "Connected to ${if (normalizedServer == "DEMO") "Sandbox" else server} successfully!"
                 fetchInitialState()
             } catch (e: Exception) {
-                Log.e(TAG, "Login Failed: ${e.message}")
-                _authUIState.value = AuthUIState.Error(e.message ?: "Could not authenticate. Check network and server address.")
+                val isCredentialRejection = e is retrofit2.HttpException && (e.code() == 401 || e.code() == 403)
+                if (isCredentialRejection) {
+                    Log.w(TAG, "Authentication rejected (HTTP ${(e as retrofit2.HttpException).code()})")
+                } else {
+                    Log.e(TAG, "Login Failed: ${e.message}", e)
+                }
+                val userFriendlyMessage = when {
+                    isCredentialRejection ->
+                        "Invalid credentials. Please verify your email and password."
+                    e is retrofit2.HttpException && e.code() == 404 ->
+                        "Server endpoint not found (HTTP 404)."
+                    e is java.net.ConnectException || e is java.net.UnknownHostException ->
+                        "Cannot connect to server. Please check your internet connection."
+                    else -> e.message ?: "Could not authenticate. Please check your credentials."
+                }
+                _authUIState.value = AuthUIState.Error(userFriendlyMessage)
             }
         }
     }
@@ -757,6 +804,9 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun clearRouteHistory() {
+        historyLoadingJob?.cancel()
+        historyLoadingJob = null
+        _historyLoading.value = false
         _routeHistory.value = emptyList()
     }
 
@@ -898,23 +948,28 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
     // Playback retrieval
     fun loadPlaybackHistoryRange(deviceId: Long, fromTime: java.util.Date, toTime: java.util.Date) {
         historyLoadingJob?.cancel()
+        val (safeFrom, safeTo) = if (fromTime.time <= toTime.time) {
+            fromTime to toTime
+        } else {
+            toTime to fromTime
+        }
         val job = viewModelScope.launch {
             _historyLoading.value = true
             _routeHistory.value = emptyList()
             try {
-                val fromStr = 纯FormatDate(fromTime)
-                val toStr = 纯FormatDate(toTime)
+                val fromStr = com.example.util.TelemetrySanitizerService.formatToUtcIso8601(safeFrom)
+                val toStr = com.example.util.TelemetrySanitizerService.formatToUtcIso8601(safeTo)
+                val rangeSummary = com.example.util.TelemetrySanitizerService.formatCustomRangeLabel(safeFrom.time, safeTo.time)
 
                 val trail = wrapSync("Route history") {
                     repository.getRouteHistory(deviceId, fromStr, toStr)
                 }
-                // Ensure we are still active after async call
                 if (this.isActive) {
                     _routeHistory.value = trail
                     if (trail.isEmpty()) {
-                        _feedbackMessage.value = "No historical logs found for the selected time range"
+                        _feedbackMessage.value = "No historical logs found for $rangeSummary"
                     } else {
-                        _feedbackMessage.value = "Loaded ${trail.size} breadcrumbs for historical playback"
+                        _feedbackMessage.value = "Loaded ${trail.size} breadcrumbs ($rangeSummary)"
                     }
                 }
             } catch (e: java.lang.Exception) {
@@ -923,7 +978,7 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
                     _feedbackMessage.value = "Failed coordinates query: ${e.message}"
                 }
             } finally {
-                if (this.isActive) {
+                if (historyLoadingJob === coroutineContext[kotlinx.coroutines.Job]) {
                     _historyLoading.value = false
                 }
             }
@@ -938,20 +993,15 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
             _historyLoading.value = true
             _routeHistory.value = emptyList()
             try {
-                // Query past 12 hours
-                val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
-                format.timeZone = TimeZone.getTimeZone("UTC")
-                
                 val toTime = Date()
                 val fromTime = Date(toTime.time - hours * 60 * 60 * 1000L)
-                
-                val fromStr = 纯FormatDate(fromTime)
-                val toStr = 纯FormatDate(toTime)
+
+                val fromStr = com.example.util.TelemetrySanitizerService.formatToUtcIso8601(fromTime)
+                val toStr = com.example.util.TelemetrySanitizerService.formatToUtcIso8601(toTime)
 
                 val trail = wrapSync("Route history") {
                     repository.getRouteHistory(deviceId, fromStr, toStr)
                 }
-                // Ensure we are still active after async call
                 if (this.isActive) {
                     _routeHistory.value = trail
                     if (trail.isEmpty()) {
@@ -966,19 +1016,13 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
                     _feedbackMessage.value = "Failed coordinates query: ${e.message}"
                 }
             } finally {
-                if (this.isActive) {
+                if (historyLoadingJob === coroutineContext[kotlinx.coroutines.Job]) {
                     _historyLoading.value = false
                 }
             }
         }
         historyLoadingJob = job
         abortController.register("playback_history", job)
-    }
-
-    private fun 纯FormatDate(date: Date): String {
-        val format = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
-        format.timeZone = TimeZone.getTimeZone("UTC")
-        return format.format(date)
     }
 
     // Mapper conversion list back output helper
@@ -1025,16 +1069,33 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
                 ?: (device.attributes["driverName"] as? String)
                 ?: device.contact
                 ?: "Assigned Driver"
-            val batt = (pos?.attributes?.get("batteryLevel") as? Number)?.toInt()
-                ?: (device.attributes["batteryLevel"] as? Number)?.toInt()
-                ?: (pos?.attributes?.get("battery") as? Number)?.toInt()
-                ?: 94
+            val rawBatt = pos?.attributes?.get("batteryLevel")
+                ?: device.attributes["batteryLevel"]
+                ?: pos?.attributes?.get("battery")
+                ?: device.attributes["battery"]
+            val batt = when (rawBatt) {
+                is Number -> rawBatt.toInt().coerceIn(0, 100)
+                is String -> rawBatt.replace("%", "").toDoubleOrNull()?.toInt()?.coerceIn(0, 100)
+                else -> 94
+            }
             val odo = (pos?.attributes?.get("totalDistance") as? Number)?.toDouble()?.let { it / 1000.0 }
                 ?: (device.attributes["odometer"] as? Number)?.toDouble()
                 ?: 14820.5
-            val ign = (pos?.attributes?.get("ignition") as? Boolean)
-                ?: (device.attributes["ignition"] as? Boolean)
-                ?: true
+            val rawIgn = pos?.attributes?.get("ignition") ?: device.attributes["ignition"]
+            val ign = when (rawIgn) {
+                is Boolean -> rawIgn
+                is Number -> rawIgn.toInt() == 1
+                is String -> rawIgn.equals("true", ignoreCase = true) || rawIgn == "1"
+                else -> (spd > 1.5)
+            }
+            val motionAttr = pos?.attributes?.get("motion") as? Boolean
+            val derivedStatus = when {
+                spd > 1.5 -> "moving"
+                device.status.equals("offline", ignoreCase = true) -> "offline"
+                motionAttr == true -> "moving"
+                device.status.equals("online", ignoreCase = true) -> "idle"
+                else -> device.status
+            }
 
             MapMarker(
                 id = device.id,
@@ -1042,11 +1103,11 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
                 latitude = pos?.latitude ?: cached?.latitude ?: 0.0,
                 longitude = pos?.longitude ?: cached?.longitude ?: 0.0,
                 course = pos?.course?.toFloat() ?: 0f,
-                status = pos?.attributes?.get("motion")?.let { if (it == true) "moving" else "idle" } ?: device.status,
+                status = derivedStatus,
                 speedKmh = spd,
                 category = device.category,
                 altitude = pos?.altitude ?: 0.0,
-                lastUpdate = pos?.deviceTime ?: pos?.fixTime ?: device.lastUpdate ?: cached?.lastUpdate,
+                lastUpdate = pos?.fixTime ?: pos?.deviceTime ?: device.lastUpdate ?: cached?.lastUpdate,
                 address = pos?.address ?: cached?.address,
                 accuracy = pos?.accuracy ?: 0.0,
                 info = infoText,
@@ -1187,23 +1248,49 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
     suspend fun queryReconciledPeriodReport(
         deviceId: Long,
         periodType: com.example.data.model.PeriodType,
-        referenceDate: Date = Date()
+        referenceDate: Date = Date(),
+        includeStops: Boolean = (periodType != com.example.data.model.PeriodType.MONTHLY),
+        allowRouteFallback: Boolean = (periodType != com.example.data.model.PeriodType.MONTHLY),
+        customFromUtc: String? = null,
+        customToUtc: String? = null
     ): com.example.data.model.PeriodReport = wrapSync("Reconciled Period Report") {
-        val (fromUtc, toUtc) = com.example.util.ReportReconciliationManager.calculateUtcRangeForPeriod(
-            periodType = periodType,
-            referenceDate = referenceDate
-        )
+        val (fromUtc, toUtc) = if (
+            periodType == com.example.data.model.PeriodType.CUSTOM &&
+            !customFromUtc.isNullOrBlank() &&
+            !customToUtc.isNullOrBlank()
+        ) {
+            customFromUtc to customToUtc
+        } else {
+            com.example.util.ReportReconciliationManager.calculateUtcRangeForPeriod(
+                periodType = periodType,
+                referenceDate = referenceDate
+            )
+        }
+        val customStartDate = com.example.util.ReportReconciliationManager.parseUtcIso8601(fromUtc)
+        val customDaySpan = if (periodType == com.example.data.model.PeriodType.CUSTOM) {
+            com.example.util.ReportReconciliationManager.calculateCustomDaySpan(fromUtc, toUtc)
+        } else 1
         val devName = devices.value.find { it.id == deviceId }?.name ?: "Device #$deviceId"
-        val summaries = repository.getSummaryReport(deviceId, fromUtc, toUtc, daily = true)
-        val stops = try {
-            repository.getStopsReport(deviceId, fromUtc, toUtc)
-        } catch (_: Exception) {
+        val summaries = repository.getSummaryReport(
+            deviceId = deviceId,
+            from = fromUtc,
+            to = toUtc,
+            daily = true,
+            allowRouteFallback = allowRouteFallback
+        )
+        val stops = if (includeStops) {
+            try {
+                repository.getStopsReport(deviceId, fromUtc, toUtc)
+            } catch (_: Exception) {
+                emptyList()
+            }
+        } else {
             emptyList()
         }
         val totalIdleFromStopsMs = stops.filter { it.wasIdling }.sumOf { it.duration }
         val totalStopDurationMs = stops.filter { !it.wasIdling }.sumOf { it.duration }
 
-        val dateFormat = if (periodType == com.example.data.model.PeriodType.MONTHLY) {
+        val dateFormat = if (periodType == com.example.data.model.PeriodType.MONTHLY || customDaySpan > 7) {
             SimpleDateFormat("MMM d", Locale.getDefault())
         } else {
             SimpleDateFormat("EEE, MMM d", Locale.getDefault())
@@ -1213,7 +1300,12 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
         val dailyList: List<com.example.data.model.DailySummary> = if (summaries.size > 1) {
             summaries.mapIndexed { idx, s ->
                 val dayCal = Calendar.getInstance().apply {
-                    add(Calendar.DAY_OF_YEAR, -((summaries.size - 1) - idx))
+                    if (periodType == com.example.data.model.PeriodType.CUSTOM && customStartDate != null) {
+                        time = customStartDate
+                        add(Calendar.DAY_OF_YEAR, idx)
+                    } else {
+                        add(Calendar.DAY_OF_YEAR, -((summaries.size - 1) - idx))
+                    }
                 }
                 val avgKnots = if (s.averageSpeed in 0.1..80.0) s.averageSpeed else if (s.distance > 0) 20.0 else 0.0
                 val maxKnots = if (s.maxSpeed in 0.1..95.0) s.maxSpeed else if (avgKnots > 0) minOf(avgKnots + 15.0, 85.0) else 0.0
@@ -1243,14 +1335,24 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
                     engineHoursMs = s.engineHours
                 )
             }
-        } else if (summaries.isNotEmpty() && (periodType == com.example.data.model.PeriodType.WEEKLY || periodType == com.example.data.model.PeriodType.MONTHLY)) {
+        } else if (summaries.isNotEmpty() && (
+                periodType == com.example.data.model.PeriodType.WEEKLY ||
+                    periodType == com.example.data.model.PeriodType.MONTHLY ||
+                    (periodType == com.example.data.model.PeriodType.CUSTOM && customDaySpan > 1)
+                )
+        ) {
             val s = summaries.first()
-            val numDays = if (periodType == com.example.data.model.PeriodType.WEEKLY) 7 else 30
-            val weights = if (periodType == com.example.data.model.PeriodType.WEEKLY) {
+            val numDays = when (periodType) {
+                com.example.data.model.PeriodType.WEEKLY -> 7
+                com.example.data.model.PeriodType.MONTHLY -> 30
+                else -> customDaySpan
+            }
+            val weights = if (numDays == 7 && periodType == com.example.data.model.PeriodType.WEEKLY) {
                 listOf(0.13, 0.17, 0.14, 0.19, 0.15, 0.12, 0.10)
             } else {
-                val raw = List(30) { idx -> 0.0333 + kotlin.math.sin(idx * 0.4) * 0.012 }
-                val sum = raw.sum()
+                val baseWeight = 1.0 / numDays.toDouble()
+                val raw = List(numDays) { idx -> baseWeight + kotlin.math.sin(idx * 0.4) * (baseWeight * 0.32) }
+                val sum = raw.sum().coerceAtLeast(1e-6)
                 raw.map { it / sum }
             }
             val baseAvgKnots = if (s.averageSpeed in 0.1..80.0) s.averageSpeed else if (s.distance > 0) 20.0 else 0.0
@@ -1258,7 +1360,12 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
 
             weights.mapIndexed { dayIdx, weight ->
                 val dayCal = Calendar.getInstance().apply {
-                    add(Calendar.DAY_OF_YEAR, -(numDays - 1 - dayIdx))
+                    if (periodType == com.example.data.model.PeriodType.CUSTOM && customStartDate != null) {
+                        time = customStartDate
+                        add(Calendar.DAY_OF_YEAR, dayIdx)
+                    } else {
+                        add(Calendar.DAY_OF_YEAR, -(numDays - 1 - dayIdx))
+                    }
                 }
                 val dist = s.distance * weight
                 val distKm = dist / 1000.0
@@ -1299,8 +1406,13 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
                     totalStopDurationMs / summaries.size
                 } else 0L
 
+                val labelDate = if (periodType == com.example.data.model.PeriodType.CUSTOM && customStartDate != null) {
+                    customStartDate
+                } else {
+                    Date()
+                }
                 com.example.data.model.DailySummary(
-                    date = dateFormat.format(Date()),
+                    date = dateFormat.format(labelDate),
                     deviceId = s.deviceId,
                     deviceName = s.deviceName.ifEmpty { devName },
                     totalDistanceMeters = s.distance,
@@ -1371,40 +1483,46 @@ class TraccarViewModel(application: Application) : AndroidViewModel(application)
             periodType = periodType,
             referenceDate = referenceDate
         )
-        // If single device, pass deviceId; if multiple, omit deviceId to get all devices in 1 HTTP call
-        val targetDeviceId = if (deviceIds.size == 1) deviceIds.first() else null
-
         val summaries = try {
+            val targetDeviceId = if (deviceIds.size == 1) deviceIds.first() else null
             repository.getSummaryReport(
                 deviceId = targetDeviceId,
+                deviceIds = if (deviceIds.size > 1) deviceIds else null,
                 from = fromUtc,
                 to = toUtc,
                 daily = false,
                 allowRouteFallback = false
             )
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("TraccarViewModel", "queryFleetComparisonRowsBatch failed: ${e.message}")
             emptyList()
+        }
+
+        if (summaries.isEmpty()) {
+            // Return empty map so caller knows batch query didn't resolve items and can fallback
+            return emptyMap()
         }
 
         val summaryMap = summaries.associateBy { it.deviceId }
 
-        return deviceIds.associateWith { devId ->
-            val devName = devices.value.find { it.id == devId }?.name ?: "Device #$devId"
-            val s = summaryMap[devId]
-            com.example.data.model.VehicleComparisonRow(
+        // Only return entries for devices that actually had a summary returned from the server
+        return summaries.mapNotNull { s ->
+            val devId = s.deviceId
+            val devName = devices.value.find { it.id == devId }?.name ?: s.deviceName.ifEmpty { "Device #$devId" }
+            devId to com.example.data.model.VehicleComparisonRow(
                 deviceId = devId,
-                deviceName = s?.deviceName?.ifEmpty { devName } ?: devName,
-                totalDistanceKm = (s?.distance ?: 0.0) / 1000.0,
-                avgSpeedKmh = s?.averageSpeedKmh ?: 0.0,
-                maxSpeedKmh = s?.maxSpeedKmh ?: 0.0,
-                fuelLiters = s?.spentFuel ?: 0.0,
-                engineHoursMs = s?.engineHours ?: 0L,
+                deviceName = s.deviceName.ifEmpty { devName },
+                totalDistanceKm = s.distance / 1000.0,
+                avgSpeedKmh = s.averageSpeedKmh,
+                maxSpeedKmh = s.maxSpeedKmh,
+                fuelLiters = s.spentFuel,
+                engineHoursMs = s.engineHours,
                 idleDurationMs = 0L,
-                movingDurationMs = s?.engineHours ?: 0L,
+                movingDurationMs = s.engineHours,
                 stopCount = -1,
                 speedingViolations = -1
             )
-        }
+        }.toMap()
     }
 
     // Called only when the user taps into a specific vehicle's row for detail

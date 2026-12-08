@@ -955,6 +955,46 @@ fun SettingsTab(
                     Text("Clear Local Tile & Report Cache", style = MaterialTheme.typography.titleSmall)
                 }
             }
+
+            Spacer(Modifier.height(10.dp))
+
+            var isRunningBatchTest by remember { mutableStateOf(false) }
+
+            OutlinedButton(
+                onClick = {
+                    coroutineScope.launch {
+                        isRunningBatchTest = true
+                        val sampleIds = viewModel.devices.value.map { it.id }.take(3).ifEmpty { listOf(1L, 2L, 3L) }
+                        val (success, message) = viewModel.repository.testBatchApiCapability(sampleIds)
+                        viewModel.triggerFeedback(message)
+                        isRunningBatchTest = false
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = MC.AccentPrimary
+                ),
+                shape = RoundedCornerShape(10.dp),
+                enabled = !isRunningBatchTest
+            ) {
+                if (isRunningBatchTest) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MC.AccentPrimary
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Testing Batch Endpoint...", style = MaterialTheme.typography.titleSmall)
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Speed,
+                        contentDescription = "API Test Icon",
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Test Batch Reports API (/api/reports/summary)", style = MaterialTheme.typography.titleSmall)
+                }
+            }
         }
 
         // ==========================================

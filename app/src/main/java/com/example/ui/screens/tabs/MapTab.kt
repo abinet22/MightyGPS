@@ -29,6 +29,7 @@ import com.example.data.model.Position
 import com.example.ui.map.MapMarker
 import com.example.ui.map.SlippyMap
 import com.example.ui.screens.components.MapStyleControlLayer
+import com.example.ui.screens.components.RoutePlaybackPanel
 import com.example.ui.theme.MC
 import com.example.ui.viewmodel.TraccarViewModel
 import com.example.ui.viewmodel.TraccarViewModel.CustomGeofence
@@ -43,6 +44,7 @@ fun MapTab(
     selectedDeviceId: Long?,
     onSelectDevice: (Long?) -> Unit,
     routeHistory: List<Position>,
+    isMapPlaybackPanelOpen: Boolean = false,
     isPlaybackActive: Boolean,
     onTogglePlayback: () -> Unit,
     playbackStepIndex: Int,
@@ -54,6 +56,8 @@ fun MapTab(
     persistentMapCenterLng: Double,
     persistentMapZoom: Float,
     mapRecenterTrigger: Int,
+    deviceFocusTrigger: Int = 0,
+    onFocusSelectedDevice: () -> Unit = {},
     isCameraFollowLocked: Boolean,
     onCameraFollowLockChanged: (Boolean) -> Unit,
     onViewportChanged: (Double, Double, Float) -> Unit,
@@ -75,7 +79,20 @@ fun MapTab(
     onShowDeviceDetailSheet: () -> Unit,
     onLoadPlaybackHistory: (Long) -> Unit,
     onClearRouteHistory: () -> Unit,
-    onCenterOnCoords: (Double, Double, Float) -> Unit
+    onCenterOnCoords: (Double, Double, Float) -> Unit,
+    playbackSpeedMultiplier: Int = 1,
+    onSetPlaybackSpeedMultiplier: (Int) -> Unit = {},
+    playbackLoop: Boolean = false,
+    onTogglePlaybackLoop: () -> Unit = {},
+    playbackRangeMode: String = "Predefined",
+    onSetPlaybackRangeMode: (String) -> Unit = {},
+    predefinedRange: String = "12h",
+    onSetPredefinedRange: (String) -> Unit = {},
+    customStartCalendar: java.util.Calendar = java.util.Calendar.getInstance(),
+    onSetCustomStartCalendar: (java.util.Calendar) -> Unit = {},
+    customEndCalendar: java.util.Calendar = java.util.Calendar.getInstance(),
+    onSetCustomEndCalendar: (java.util.Calendar) -> Unit = {},
+    onFetchHistoryRange: ((Long, java.util.Date, java.util.Date) -> Unit)? = null
 ) {
     DisposableEffect(Unit) {
         onDispose {
@@ -83,7 +100,14 @@ fun MapTab(
         }
     }
 
-    val mapMarkers = viewModel.getMapMarkers(realtimePositions, devices)
+    LaunchedEffect(Unit) {
+        viewModel.syncLiveNow()
+    }
+
+    val isSocketConnected by viewModel.isSocketConnected.collectAsState()
+    val mapMarkers = remember(realtimePositions, devices, cachedDevices) {
+        viewModel.getMapMarkers(realtimePositions, devices)
+    }
     val selectedGeofenceDetail by viewModel.selectedGeofence.collectAsState()
 
     // If historical playback coordinates are loaded, draw them dynamically center on that trail
@@ -136,18 +160,29 @@ fun MapTab(
             modifier = Modifier.fillMaxSize(),
             initialCenterLat = if (playLat != null && isCameraFollowLocked) playLat else mapCenterLat,
             initialCenterLng = if (playLng != null && isCameraFollowLocked) playLng else mapCenterLng,
-            initialZoom = if (playLat != null && isCameraFollowLocked) 17f else if (selectedDeviceId != null && isCameraFollowLocked) 17f else persistentMapZoom,
+            initialZoom = if (playLat != null && isCameraFollowLocked) 17.5f else if (selectedDeviceId != null && isCameraFollowLocked) maxOf(persistentMapZoom, 18.8f) else persistentMapZoom,
             playbackStepIndex = if (routeHistory.isNotEmpty()) playbackStepIndex else -1,
+            animatedPlaybackLat = animatedPlaybackLat,
+            animatedPlaybackLng = animatedPlaybackLng,
+            animatedPlaybackCourse = animatedPlaybackCourse,
+            isPlaybackPlaying = isPlaybackActive,
             markers = mapMarkers,
             routePath = routeHistory,
             selectedMarkerId = selectedDeviceId,
-            recenterTriggerKey = mapRecenterTrigger,
+            recenterTriggerKey = if (routeHistory.isNotEmpty()) {
+                if (isCameraFollowLocked) playbackStepIndex else null
+            } else {
+                mapRecenterTrigger
+            },
+            focusZoom = 18.8f,
+            forceFocusTrigger = deviceFocusTrigger,
             onMarkerClick = { id ->
                 if (id == -1L) {
-                    onSelectDevice(null)
+                    if (routeHistory.isEmpty()) {
+                        onSelectDevice(null)
+                    }
                 } else {
                     onSelectDevice(id)
-                    onShowDeviceDetailSheet()
                 }
             },
             isDarkMode = true,
@@ -484,49 +519,149 @@ fun MapTab(
             }
         }
 
-        // Floating Fleet Devices Menu Button
-        Surface(
-            onClick = onOpenFleetDrawer,
+        // Floating Fleet Devices Menu & Live Telemetry Sync Status Controls
+        Column(
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .padding(start = 12.dp, top = 12.dp)
-                .zIndex(150f)
-                .testTag("btn_fleet_devices_menu"),
-            shape = RoundedCornerShape(24.dp),
-            color = Color(0xFA0F172A),
-            border = BorderStroke(1.5.dp, Color(0xFF3B82F6)),
-            shadowElevation = 10.dp,
-            tonalElevation = 10.dp
+                .zIndex(150f),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalAlignment = Alignment.Start
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically
+            Surface(
+                onClick = onOpenFleetDrawer,
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .testTag("btn_fleet_devices_menu"),
+                shape = RoundedCornerShape(24.dp),
+                color = Color(0xFA0F172A),
+                border = BorderStroke(1.5.dp, Color(0xFF3B82F6)),
+                shadowElevation = 10.dp,
+                tonalElevation = 10.dp
             ) {
-                Icon(
-                    imageVector = Icons.Default.Menu,
-                    contentDescription = "Open Fleet Devices Sidebar",
-                    tint = Color(0xFF60A5FA),
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                val devCount = if (devices.isNotEmpty()) devices.size else cachedDevices.size
-                Text(
-                    text = "Fleet ($devCount)",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = Color.White
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Menu,
+                        contentDescription = "Open Fleet Devices Sidebar",
+                        tint = Color(0xFF60A5FA),
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    val devCount = if (devices.isNotEmpty()) devices.size else cachedDevices.size
+                    Text(
+                        text = "Fleet ($devCount)",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                }
+            }
+
+            Surface(
+                onClick = { viewModel.syncLiveNow() },
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                    .testTag("btn_live_sync_status"),
+                shape = RoundedCornerShape(24.dp),
+                color = Color(0xEC0B132B),
+                border = BorderStroke(
+                    1.dp,
+                    if (isSocketConnected) MC.StatusOnline.copy(alpha = 0.8f) else MC.StatusIdle.copy(alpha = 0.8f)
+                ),
+                shadowElevation = 6.dp
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .background(
+                                if (isSocketConnected) MC.StatusOnline else MC.StatusIdle,
+                                CircleShape
+                            )
+                    )
+                    Text(
+                        text = if (isSocketConnected) "LIVE" else "SYNC",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    Icon(
+                        imageVector = Icons.Default.Refresh,
+                        contentDescription = "Refresh live vehicle positions",
+                        tint = if (isSocketConnected) MC.StatusOnline else MC.StatusIdle,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
             }
         }
 
-        // Overlay: Collapsible details HUD on top of map (shown ONLY when a device is selected)
+        // Dedicated Route Playback Panel Overlay
         AnimatedVisibility(
-            visible = selectedDeviceId != null,
+            visible = routeHistory.isNotEmpty() || isMapPlaybackPanelOpen,
             enter = slideInVertically { it } + fadeIn(),
             exit = slideOutVertically { it } + fadeOut(),
             modifier = Modifier
                 .fillMaxWidth()
                 .align(Alignment.BottomCenter)
+                .zIndex(200f)
+        ) {
+            val playbackDev = devices.find { it.id == selectedDeviceId }
+                ?: cachedDevices.find { it.id == selectedDeviceId }?.let { cached ->
+                    Device(id = cached.id, name = cached.name, uniqueId = cached.uniqueId, status = cached.status, lastUpdate = cached.lastUpdate, category = cached.category)
+                }
+
+            val isMetric = viewModel.sessionManager.unitSystem == "metric"
+
+            RoutePlaybackPanel(
+                device = playbackDev,
+                routeHistory = routeHistory,
+                historyLoading = historyLoading,
+                isPlaybackActive = isPlaybackActive,
+                onTogglePlayback = onTogglePlayback,
+                playbackStepIndex = playbackStepIndex,
+                onUpdatePlaybackStepIndex = onUpdatePlaybackStepIndex,
+                playbackSpeedMultiplier = playbackSpeedMultiplier,
+                onSetPlaybackSpeedMultiplier = onSetPlaybackSpeedMultiplier,
+                playbackLoop = playbackLoop,
+                onTogglePlaybackLoop = onTogglePlaybackLoop,
+                isCameraFollowLocked = isCameraFollowLocked,
+                onToggleCameraFollowLock = { onCameraFollowLockChanged(!isCameraFollowLocked) },
+                playbackRangeMode = playbackRangeMode,
+                onSetPlaybackRangeMode = onSetPlaybackRangeMode,
+                predefinedRange = predefinedRange,
+                onSetPredefinedRange = onSetPredefinedRange,
+                customStartCalendar = customStartCalendar,
+                onSetCustomStartCalendar = onSetCustomStartCalendar,
+                customEndCalendar = customEndCalendar,
+                onSetCustomEndCalendar = onSetCustomEndCalendar,
+                onFetchHistory = { devId, fromDate, toDate ->
+                    if (onFetchHistoryRange != null) {
+                        onFetchHistoryRange(devId, fromDate, toDate)
+                    } else {
+                        viewModel.loadPlaybackHistoryRange(devId, fromDate, toDate)
+                    }
+                },
+                onClosePlayback = onClearRouteHistory,
+                isMetric = isMetric
+            )
+        }
+
+        // Overlay: Collapsible details HUD on top of map (shown ONLY when a device is selected AND no playback active)
+        AnimatedVisibility(
+            visible = selectedDeviceId != null && routeHistory.isEmpty() && !isMapPlaybackPanelOpen,
+            enter = slideInVertically { it } + fadeIn(),
+            exit = slideOutVertically { it } + fadeOut(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.BottomCenter)
+                .zIndex(100f)
         ) {
             Box(
                 modifier = Modifier
@@ -574,22 +709,95 @@ fun MapTab(
                                             style = MaterialTheme.typography.labelSmall
                                         )
                                     }
-                                    // Speed badge
-                                    Card(
-                                        colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B))
+                                    // Real-Time Telemetry Badges (Ignition, Speed, Battery)
+                                    val displaySpeed = pos?.speedKmh ?: cachedDevices.find { it.id == selectedDeviceId }?.speed ?: 0.0
+                                    val isMetric = viewModel.sessionManager.unitSystem == "metric"
+                                    val rawIgnition = pos?.attributes?.get("ignition") ?: dev.attributes["ignition"]
+                                    val isIgnitionOn = when (rawIgnition) {
+                                        is Boolean -> rawIgnition
+                                        is Number -> rawIgnition.toInt() == 1
+                                        is String -> rawIgnition.equals("true", ignoreCase = true) || rawIgnition == "1"
+                                        else -> null
+                                    }
+                                    val rawBatt = pos?.attributes?.get("batteryLevel") ?: dev.attributes["batteryLevel"] ?: pos?.attributes?.get("battery")
+                                    val battPct = when (rawBatt) {
+                                        is Number -> rawBatt.toInt().coerceIn(0, 100)
+                                        is String -> rawBatt.replace("%", "").toDoubleOrNull()?.toInt()?.coerceIn(0, 100)
+                                        else -> null
+                                    }
+
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
-                                        val displaySpeed = pos?.speedKmh ?: cachedDevices.find { it.id == selectedDeviceId }?.speed ?: 0.0
-                                        val isMetric = viewModel.sessionManager.unitSystem == "metric"
-                                        Text(
-                                            text = UnitFormatter.speed(displaySpeed, isMetric),
-                                            color = Color(0xFF10B981),
-                                            fontWeight = FontWeight.Bold,
-                                            style = MaterialTheme.typography.titleMedium,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        if (isIgnitionOn != null) {
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = if (isIgnitionOn) Color(0xFF10B981).copy(alpha = 0.2f) else Color(0xFF1E293B),
+                                                border = BorderStroke(1.dp, if (isIgnitionOn) Color(0xFF10B981) else Color(0xFF475569))
+                                            ) {
+                                                Text(
+                                                    text = if (isIgnitionOn) "IGN ON" else "IGN OFF",
+                                                    color = if (isIgnitionOn) Color(0xFF10B981) else Color(0xFF94A3B8),
+                                                    fontWeight = FontWeight.Bold,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+
+                                        Card(
+                                            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
+                                            border = BorderStroke(1.dp, Color(0xFF3B82F6).copy(alpha = 0.4f))
+                                        ) {
+                                            Text(
+                                                text = UnitFormatter.speed(displaySpeed, isMetric),
+                                                color = if (displaySpeed > 1.0) Color(0xFF60A5FA) else Color(0xFF94A3B8),
+                                                fontWeight = FontWeight.Bold,
+                                                style = MaterialTheme.typography.labelMedium,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                            )
+                                        }
+
+                                        if (battPct != null) {
+                                            val battColor = when {
+                                                battPct >= 50 -> Color(0xFF10B981)
+                                                battPct >= 20 -> Color(0xFFF59E0B)
+                                                else -> Color(0xFFEF4444)
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = battColor.copy(alpha = 0.15f),
+                                                border = BorderStroke(1.dp, battColor.copy(alpha = 0.4f))
+                                            ) {
+                                                Text(
+                                                    text = "$battPct%",
+                                                    color = battColor,
+                                                    fontWeight = FontWeight.Bold,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    IconButton(
+                                        onClick = onFocusSelectedDevice,
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .testTag("btn_focus_selected_device")
+                                    ) {
+                                        Icon(
+                                            Icons.Default.GpsFixed,
+                                            contentDescription = "Zoom to selected device",
+                                            tint = Color(0xFF60A5FA)
                                         )
                                     }
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    IconButton(onClick = { onSelectDevice(null) }) {
+                                    IconButton(
+                                        onClick = { onSelectDevice(null) },
+                                        modifier = Modifier.size(48.dp)
+                                    ) {
                                         Icon(Icons.Default.Close, contentDescription = "Deselect", tint = Color.Gray)
                                     }
                                 }
@@ -633,86 +841,6 @@ fun MapTab(
                                         }
                                     }
                                 }
-
-                                // Playback interface active display
-                                if (routeHistory.isNotEmpty()) {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = 10.dp)
-                                            .background(Color(0xCC0F172A), RoundedCornerShape(10.dp))
-                                            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(10.dp))
-                                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier.weight(1f)
-                                            ) {
-                                                IconButton(
-                                                    onClick = onTogglePlayback,
-                                                    modifier = Modifier.size(32.dp)
-                                                ) {
-                                                    Icon(
-                                                        if (isPlaybackActive) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                                        contentDescription = "Play/Pause",
-                                                        tint = Color(0xFF3B82F6),
-                                                        modifier = Modifier.size(20.dp)
-                                                    )
-                                                }
-                                                Spacer(modifier = Modifier.width(8.dp))
-                                                val currentSpd = routeHistory.getOrNull(playbackStepIndex)?.speedKmh ?: 0.0
-                                                Text(
-                                                    text = "Pos ${playbackStepIndex + 1}/${routeHistory.size} • ${String.format("%.1f", currentSpd)} km/h",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = Color.White,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                            ) {
-                                                TextButton(
-                                                    onClick = {
-                                                        onLoadPlaybackHistory(dev.id)
-                                                    },
-                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                                    modifier = Modifier.height(28.dp)
-                                                ) {
-                                                    Text("Reset", style = MaterialTheme.typography.labelSmall, color = Color(0xFF94A3B8), maxLines = 1, softWrap = false)
-                                                }
-                                                TextButton(
-                                                    onClick = onClearRouteHistory,
-                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                                    modifier = Modifier.height(28.dp)
-                                                ) {
-                                                    Text("Close", style = MaterialTheme.typography.labelSmall, color = Color(0xFFEF4444), fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
-                                                }
-                                            }
-                                        }
-
-                                        Slider(
-                                            value = playbackStepIndex.toFloat(),
-                                            onValueChange = {
-                                                onUpdatePlaybackStepIndex(it.toInt())
-                                            },
-                                            valueRange = 0f..(routeHistory.size - 1).toFloat().coerceAtLeast(1f),
-                                            colors = SliderDefaults.colors(
-                                                thumbColor = Color(0xFF3B82F6),
-                                                activeTrackColor = Color(0xFF3B82F6),
-                                                inactiveTrackColor = Color(0xFF1E293B)
-                                            )
-                                        )
-                                    }
-                                }
                             }
                         }
                     }
@@ -721,3 +849,4 @@ fun MapTab(
         }
     }
 }
+

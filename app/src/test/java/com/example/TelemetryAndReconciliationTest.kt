@@ -149,6 +149,20 @@ class TelemetryAndReconciliationTest {
         assertEquals(4, sanitized.size) // Point 1 (start), Point 5, Point 6, Point 7 (end)
     }
 
+    @Test
+    fun telemetrySanitizer_sortsChronologicallyAndPreservesGeoValidFallback() {
+        val outOfOrderFallback = listOf(
+            Position(id = 3, latitude = 9.0300, longitude = 38.7600, speed = 20.0, valid = false, fixTime = "2026-11-26T10:02:00Z"),
+            Position(id = 1, latitude = 9.0100, longitude = 38.7400, speed = 15.0, valid = false, fixTime = "2026-11-26T10:00:00Z"),
+            Position(id = 2, latitude = 9.0200, longitude = 38.7500, speed = 18.0, valid = false, fixTime = "2026-11-26T10:01:00Z"),
+            Position(id = 4, latitude = 0.0, longitude = 0.0, speed = 0.0, valid = false, fixTime = "2026-11-26T10:03:00Z")
+        )
+
+        val sanitized = TelemetrySanitizerService.sanitizeRoute(outOfOrderFallback)
+
+        assertEquals(listOf(1L, 2L, 3L), sanitized.map { it.id })
+    }
+
     // =========================================================================
     // 4. ADVANCED TELEMATICS REPORT GENERATORS
     // =========================================================================
@@ -229,5 +243,245 @@ class TelemetryAndReconciliationTest {
             targetTimeZone = utcZone
         )
         assertEquals("14:30:00", timeOnly)
+    }
+
+    // =========================================================================
+    // 5. LIVE TELEMETRY MERGE & STALENESS FILTERING
+    // =========================================================================
+
+    @Test
+    fun livePositionMerge_rejectsZeroCoordsAndStaleOutOfOrderUpdates() {
+        val current = Position(
+            id = 500L,
+            deviceId = 10L,
+            fixTime = "2026-11-13T10:00:10Z",
+            deviceTime = "2026-11-13T10:00:10Z",
+            latitude = 9.0192,
+            longitude = 38.7525,
+            speed = 25.0,
+            course = 90.0,
+            attributes = mapOf("ignition" to true, "batteryLevel" to 88)
+        )
+
+        // 1. Heartbeat (0.0, 0.0) packet must NEVER erase a valid live coordinate
+        val zeroHeartbeat = current.copy(
+            id = 501L,
+            fixTime = "2026-11-13T10:00:15Z",
+            latitude = 0.0,
+            longitude = 0.0
+        )
+        assertFalse(com.example.data.repo.TraccarRepository.shouldAcceptPosition(current, zeroHeartbeat))
+
+        // 2. Older delayed REST position must NOT regress newer WebSocket fix
+        val stalePoll = current.copy(
+            id = 499L,
+            fixTime = "2026-11-13T10:00:05Z",
+            deviceTime = "2026-11-13T10:00:05Z",
+            latitude = 9.0180
+        )
+        assertFalse(com.example.data.repo.TraccarRepository.shouldAcceptPosition(current, stalePoll))
+
+        // 3. Identical duplicate REST poll must be ignored to prevent unnecessary recompositions
+        assertFalse(com.example.data.repo.TraccarRepository.shouldAcceptPosition(current, current.copy()))
+
+        // 4. Newer live fix must be accepted immediately
+        val newerFix = current.copy(
+            id = 502L,
+            fixTime = "2026-11-13T10:00:12Z",
+            latitude = 9.0198,
+            longitude = 38.7531
+        )
+        assertTrue(com.example.data.repo.TraccarRepository.shouldAcceptPosition(current, newerFix))
+
+        // 5. Same-timestamp ignition/speed update must also be accepted
+        val attributeChange = current.copy(
+            speed = 0.0,
+            attributes = mapOf("ignition" to false, "batteryLevel" to 87)
+        )
+        assertTrue(com.example.data.repo.TraccarRepository.shouldAcceptPosition(current, attributeChange))
+    }
+
+    // =========================================================================
+    // 6. SELECTIVE REPORT MODE QUERY PLANNING (TRACCAR 9 REPORT TYPES)
+    // =========================================================================
+
+    @Test
+    fun selectiveReportPlan_onlyQueriesRequiredEndpointsPerMode() {
+        val summaryPlan = com.example.util.ReportDataLoader.planForReportType(com.example.util.ReportType.SUMMARY)
+        assertTrue(summaryPlan.fetchSummary)
+        assertFalse(summaryPlan.fetchTrips)
+        assertFalse(summaryPlan.fetchStops)
+        assertFalse(summaryPlan.fetchEvents)
+        assertFalse(summaryPlan.fetchPositions)
+        assertEquals(1, summaryPlan.estimatedEndpointCount)
+
+        val tripsPlan = com.example.util.ReportDataLoader.planForReportType(com.example.util.ReportType.TRIPS)
+        assertFalse(tripsPlan.fetchSummary)
+        assertTrue(tripsPlan.fetchTrips)
+        assertFalse(tripsPlan.fetchStops)
+        assertFalse(tripsPlan.fetchEvents)
+        assertEquals(1, tripsPlan.estimatedEndpointCount)
+
+        val stopsPlan = com.example.util.ReportDataLoader.planForReportType(com.example.util.ReportType.STOPS)
+        assertTrue(stopsPlan.fetchStops)
+        assertEquals(1, stopsPlan.estimatedEndpointCount)
+
+        val eventsPlan = com.example.util.ReportDataLoader.planForReportType(com.example.util.ReportType.EVENTS)
+        assertTrue(eventsPlan.fetchEvents)
+        assertEquals(1, eventsPlan.estimatedEndpointCount)
+
+        val geofencesPlan = com.example.util.ReportDataLoader.planForReportType(com.example.util.ReportType.GEOFENCES)
+        assertTrue(geofencesPlan.fetchEvents)
+        assertEquals(1, geofencesPlan.estimatedEndpointCount)
+
+        val positionsPlan = com.example.util.ReportDataLoader.planForReportType(com.example.util.ReportType.POSITIONS)
+        assertTrue(positionsPlan.fetchPositions)
+        assertEquals(1, positionsPlan.estimatedEndpointCount)
+
+        val chartPlan = com.example.util.ReportDataLoader.planForReportType(com.example.util.ReportType.CHART)
+        assertTrue(chartPlan.fetchSummary)
+        assertEquals(1, chartPlan.estimatedEndpointCount)
+
+        val combinedPlan = com.example.util.ReportDataLoader.planForReportType(com.example.util.ReportType.COMBINED)
+        assertTrue(combinedPlan.fetchSummary)
+        assertTrue(combinedPlan.fetchTrips)
+        assertTrue(combinedPlan.fetchStops)
+        assertTrue(combinedPlan.fetchEvents)
+        assertFalse(combinedPlan.fetchPositions)
+        assertEquals(4, combinedPlan.estimatedEndpointCount)
+
+        val replayPlan = com.example.util.ReportDataLoader.planForReportType(com.example.util.ReportType.REPLAY)
+        assertTrue(replayPlan.isNavigationOnly)
+        assertEquals(0, replayPlan.estimatedEndpointCount)
+    }
+
+    @Test
+    fun selectiveReportLoader_executesOnlySelectedEndpointAndPreservesLoadedData() = kotlinx.coroutines.runBlocking {
+        var summaryCalls = 0
+        var tripsCalls = 0
+        var stopsCalls = 0
+        var eventsCalls = 0
+        var positionsCalls = 0
+
+        val sampleSummary = com.example.data.model.ReportSummary(deviceId = 1L, deviceName = "Truck 01", distance = 42_000.0)
+        val sampleTrip = com.example.data.model.ReportTrip(deviceId = 1L, deviceName = "Truck 01", distance = 12_500.0)
+
+        val afterSummary = com.example.util.ReportDataLoader.loadForType(
+            reportType = com.example.util.ReportType.SUMMARY,
+            fetchSummary = { summaryCalls++; listOf(sampleSummary) },
+            fetchTrips = { tripsCalls++; listOf(sampleTrip) },
+            fetchStops = { stopsCalls++; emptyList() },
+            fetchEvents = { eventsCalls++; emptyList() },
+            fetchPositions = { positionsCalls++; emptyList() }
+        )
+
+        assertEquals(1, summaryCalls)
+        assertEquals(0, tripsCalls)
+        assertEquals(0, stopsCalls)
+        assertEquals(0, eventsCalls)
+        assertEquals(0, positionsCalls)
+        assertEquals(1, afterSummary.summaries.size)
+        assertEquals(0, afterSummary.trips.size)
+
+        // Now user switches to Trips in Monthly mode -> ONLY fetchTrips is invoked, summary remains intact
+        val afterTrips = com.example.util.ReportDataLoader.loadForType(
+            reportType = com.example.util.ReportType.TRIPS,
+            existing = afterSummary,
+            fetchSummary = { summaryCalls++; listOf(sampleSummary) },
+            fetchTrips = { tripsCalls++; listOf(sampleTrip) },
+            fetchStops = { stopsCalls++; emptyList() },
+            fetchEvents = { eventsCalls++; emptyList() },
+            fetchPositions = { positionsCalls++; emptyList() }
+        )
+
+        assertEquals(1, summaryCalls) // unchanged!
+        assertEquals(1, tripsCalls)
+        assertEquals(0, stopsCalls)
+        assertEquals(0, eventsCalls)
+        assertEquals(0, positionsCalls)
+        assertEquals(1, afterTrips.summaries.size)
+        assertEquals(1, afterTrips.trips.size)
+    }
+
+    @Test
+    fun customDateRange_validatesAndNormalizesUtcBounds() {
+        val startMs = 1_755_000_000_000L
+        val endMs = startMs + 3L * 24L * 3600L * 1000L + 2L * 3600L * 1000L // +3d 2h
+
+        assertTrue(TelemetrySanitizerService.isValidCustomRange(startMs, endMs))
+        assertFalse(TelemetrySanitizerService.isValidCustomRange(endMs, startMs))
+        assertFalse(TelemetrySanitizerService.isValidCustomRange(startMs, startMs))
+
+        val (fromUtc, toUtc) = TelemetrySanitizerService.computeCustomRange(Date(startMs), Date(endMs))
+        val (swappedFrom, swappedTo) = TelemetrySanitizerService.computeCustomRange(Date(endMs), Date(startMs))
+        assertEquals(fromUtc, swappedFrom)
+        assertEquals(toUtc, swappedTo)
+
+        val (reconciledFrom, reconciledTo) = ReportReconciliationManager.calculateUtcRangeForPeriod(
+            periodType = PeriodType.CUSTOM,
+            customFromDate = Date(startMs),
+            customToDate = Date(endMs)
+        )
+        assertEquals(fromUtc, reconciledFrom)
+        assertEquals(toUtc, reconciledTo)
+
+        val daySpan = ReportReconciliationManager.calculateCustomDaySpan(fromUtc, toUtc)
+        assertEquals(4, daySpan)
+    }
+
+    // =========================================================================
+    // 7. ROUTE SIMPLIFICATION & OFFLOADED ROUTE METRICS
+    // =========================================================================
+
+    @Test
+    fun douglasPeucker_downsamplesDenseTrailWhilePreservingStartEndAndStops() {
+        val denseRoute = (0 until 1200).map { idx ->
+            val tSec = idx * 5
+            val min = (tSec / 60) % 60
+            val hr = 8 + (tSec / 3600)
+            val sec = tSec % 60
+            val iso = String.format(java.util.Locale.US, "2026-11-26T%02d:%02d:%02dZ", hr, min, sec)
+            // Create a curve with a clear stop cluster around idx 400..405
+            val isStop = idx in 400..405
+            val lat = 9.0 + idx * 0.0002 + kotlin.math.sin(idx * 0.05) * 0.0004
+            val lng = 38.7 + idx * 0.00015
+            Position(
+                id = idx.toLong() + 1L,
+                latitude = lat,
+                longitude = lng,
+                speed = if (isStop) 0.0 else 25.0,
+                valid = true,
+                fixTime = iso,
+                deviceTime = iso
+            )
+        }
+
+        val sanitized = TelemetrySanitizerService.sanitizeRoute(denseRoute, maxPoints = 350)
+
+        assertTrue("Expected <= 350 points, got ${sanitized.size}", sanitized.size <= 350)
+        assertTrue("Expected substantial route shape preserved", sanitized.size >= 20)
+        assertEquals(denseRoute.first().id, sanitized.first().id)
+        assertEquals(denseRoute.last().id, sanitized.last().id)
+        assertTrue("Expected stop transition preserved", sanitized.any { it.speedKmh < 2.0 })
+    }
+
+    @Test
+    fun computeRouteMetrics_calculatesDistanceSpeedsAndCountsAccurately() {
+        val positions = listOf(
+            Position(id = 1L, latitude = 9.0000, longitude = 38.7000, speed = 0.5),   // ~0.93 km/h -> stop
+            Position(id = 2L, latitude = 9.0090, longitude = 38.7000, speed = 30.0),  // ~55.56 km/h
+            Position(id = 3L, latitude = 9.0180, longitude = 38.7000, speed = 50.0)   // ~92.60 km/h -> high speed
+        )
+
+        val metrics = TelemetrySanitizerService.computeRouteMetrics(positions)
+
+        assertEquals(3, metrics.cumulativeDistanceKm.size)
+        assertEquals(0.0, metrics.cumulativeDistanceKm[0], 0.001)
+        assertTrue(metrics.cumulativeDistanceKm[1] > 0.9 && metrics.cumulativeDistanceKm[1] < 1.1)
+        assertEquals(metrics.totalDistanceKm, metrics.cumulativeDistanceKm.last(), 0.0001)
+        assertTrue(metrics.totalDistanceKm > 1.8 && metrics.totalDistanceKm < 2.2)
+        assertEquals(50.0 * 1.852, metrics.maxSpeedKmh, 0.2)
+        assertEquals(1, metrics.stopCount)
+        assertEquals(1, metrics.highSpeedCount)
     }
 }

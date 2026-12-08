@@ -382,12 +382,49 @@ fun FleetDevicesDrawerOverlay(
                                         ) {
                                             if (isOnline) {
                                                 val isMetric = unitSystem == "metric"
-                                                Text(
-                                                    text = UnitFormatter.speed(speedVal, isMetric),
-                                                    color = MC.StatusOnline,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.Bold
-                                                )
+                                                val rawIgnition = pos?.attributes?.get("ignition") ?: dev.attributes["ignition"]
+                                                val isIgnitionOn = when (rawIgnition) {
+                                                    is Boolean -> rawIgnition
+                                                    is Number -> rawIgnition.toInt() == 1
+                                                    is String -> rawIgnition.equals("true", ignoreCase = true) || rawIgnition == "1"
+                                                    else -> null
+                                                }
+                                                val rawBatt = pos?.attributes?.get("batteryLevel") ?: dev.attributes["batteryLevel"] ?: pos?.attributes?.get("battery")
+                                                val battPct = when (rawBatt) {
+                                                    is Number -> rawBatt.toInt().coerceIn(0, 100)
+                                                    is String -> rawBatt.replace("%", "").toDoubleOrNull()?.toInt()?.coerceIn(0, 100)
+                                                    else -> null
+                                                }
+
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    if (isIgnitionOn != null) {
+                                                        Text(
+                                                            text = if (isIgnitionOn) "IGN ON" else "IGN OFF",
+                                                            color = if (isIgnitionOn) MC.StatusOnline else MC.TextTertiary,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                        Text("•", color = MC.TextTertiary, style = MaterialTheme.typography.labelSmall)
+                                                    }
+                                                    Text(
+                                                        text = UnitFormatter.speed(speedVal, isMetric),
+                                                        color = if (speedVal > 1.0) MC.AccentPrimary else MC.TextSecondary,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.Bold
+                                                    )
+                                                    if (battPct != null) {
+                                                        Text("•", color = MC.TextTertiary, style = MaterialTheme.typography.labelSmall)
+                                                        Text(
+                                                            text = "$battPct%",
+                                                            color = if (battPct >= 50) MC.StatusOnline else if (battPct >= 20) MC.StatusIdle else MC.StatusOffline,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                    }
+                                                }
                                                 StatusBadge(text = "Online", color = MC.StatusOnline)
                                             } else {
                                                 StatusBadge(text = "Offline", color = MC.StatusOffline)
@@ -427,10 +464,35 @@ fun TrackScorecard(title: String, count: String, color: Color, modifier: Modifie
 fun DeviceRow(
     device: Device,
     position: Position?,
+    unitSystem: String = "metric",
     isAdmin: Boolean = false,
     onSelect: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val speedKmh = position?.speedKmh ?: 0.0
+    val isMetric = unitSystem == "metric"
+    val isMoving = speedKmh > 1.0
+
+    // Ignition extraction (handles Boolean, Number, or String)
+    val rawIgnition = position?.attributes?.get("ignition") ?: device.attributes["ignition"]
+    val isIgnitionOn: Boolean? = when (rawIgnition) {
+        is Boolean -> rawIgnition
+        is Number -> rawIgnition.toInt() == 1
+        is String -> rawIgnition.equals("true", ignoreCase = true) || rawIgnition == "1"
+        else -> null
+    }
+
+    // Battery extraction (percentage or level)
+    val rawBattery = position?.attributes?.get("batteryLevel")
+        ?: device.attributes["batteryLevel"]
+        ?: position?.attributes?.get("battery")
+        ?: device.attributes["battery"]
+    val batteryPct: Int? = when (rawBattery) {
+        is Number -> rawBattery.toInt().coerceIn(0, 100)
+        is String -> rawBattery.replace("%", "").toDoubleOrNull()?.toInt()?.coerceIn(0, 100)
+        else -> null
+    }
+
     Card(
         colors = CardDefaults.cardColors(containerColor = MC.Surface1),
         shape = RoundedCornerShape(12.dp),
@@ -487,6 +549,126 @@ fun DeviceRow(
                         }
                     }
                 }
+
+                // Real-time Telemetry Status Badges (Ignition, Speed, Battery)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // Ignition Status Badge
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = when (isIgnitionOn) {
+                            true -> MC.StatusOnline.copy(alpha = 0.15f)
+                            false -> MC.Surface2
+                            null -> MC.Surface2
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            when (isIgnitionOn) {
+                                true -> MC.StatusOnline.copy(alpha = 0.5f)
+                                false -> MC.TextTertiary.copy(alpha = 0.3f)
+                                null -> Color.Transparent
+                            }
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PowerSettingsNew,
+                                contentDescription = "Ignition Status",
+                                tint = when (isIgnitionOn) {
+                                    true -> MC.StatusOnline
+                                    false -> MC.TextTertiary
+                                    null -> MC.TextTertiary
+                                },
+                                modifier = Modifier.size(11.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = when (isIgnitionOn) {
+                                    true -> "IGN ON"
+                                    false -> "IGN OFF"
+                                    null -> "IGN --"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = when (isIgnitionOn) {
+                                    true -> MC.StatusOnline
+                                    false -> MC.TextSecondary
+                                    null -> MC.TextTertiary
+                                }
+                            )
+                        }
+                    }
+
+                    // Real-Time Speed Badge
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (isMoving) MC.AccentPrimary.copy(alpha = 0.15f) else MC.Surface2,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isMoving) MC.AccentPrimary.copy(alpha = 0.5f) else Color.Transparent
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Speed,
+                                contentDescription = "Speed",
+                                tint = if (isMoving) MC.AccentPrimary else MC.TextTertiary,
+                                modifier = Modifier.size(11.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                text = if (isMoving) UnitFormatter.speed(speedKmh, isMetric) else "0 km/h",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (isMoving) FontWeight.Bold else FontWeight.Normal,
+                                color = if (isMoving) MC.TextPrimary else MC.TextSecondary
+                            )
+                        }
+                    }
+
+                    // Battery Level Badge
+                    if (batteryPct != null) {
+                        val batteryColor = when {
+                            batteryPct >= 50 -> MC.StatusOnline
+                            batteryPct >= 20 -> MC.StatusIdle
+                            else -> MC.StatusOffline
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = batteryColor.copy(alpha = 0.15f),
+                            border = BorderStroke(1.dp, batteryColor.copy(alpha = 0.4f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.BatteryChargingFull,
+                                    contentDescription = "Battery",
+                                    tint = batteryColor,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "$batteryPct%",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = batteryColor
+                                )
+                            }
+                        }
+                    }
+                }
                 
                 val odoRaw = position?.attributes?.get("odometer") ?: position?.attributes?.get("totalDistance") ?: device.attributes["odometer"] ?: device.attributes["totalDistance"]
                 val odoValue = when (odoRaw) {
@@ -526,11 +708,35 @@ fun DeviceRow(
                 }
             }
 
-            Column(horizontalAlignment = Alignment.End) {
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.padding(start = 6.dp)
+            ) {
                 StatusBadge(
                     text = device.status.uppercase(),
                     color = if (device.status == "online") MC.StatusOnline else MC.StatusOffline
                 )
+                if (device.status == "online") {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(5.dp)
+                                .clip(CircleShape)
+                                .background(MC.StatusOnline)
+                        )
+                        Text(
+                            text = "LIVE",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = MC.StatusOnline
+                        )
+                    }
+                }
             }
         }
     }

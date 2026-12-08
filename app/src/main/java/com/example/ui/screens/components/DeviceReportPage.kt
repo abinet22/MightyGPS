@@ -1,32 +1,63 @@
 package com.example.ui.screens.components
 
 import android.content.Intent
-import androidx.compose.foundation.BorderStroke
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Place
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import com.example.data.model.*
+import com.example.data.model.Device
+import com.example.data.model.Position
 import com.example.ui.theme.MC
 import com.example.ui.viewmodel.TraccarViewModel
-import com.example.util.GeofenceUtils
-import com.example.util.ReportStateHolder
+import com.example.util.ReportType
+import com.example.util.TelemetrySanitizerService
 import com.example.util.UnitFormatter
 import com.example.util.generatePdfReport
 import com.example.util.rememberReportState
@@ -35,7 +66,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
-import java.util.*
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun DeviceReportPage(
@@ -45,21 +77,52 @@ fun DeviceReportPage(
     appLanguage: String,
     onBack: () -> Unit,
     onViewOnMap: () -> Unit,
-    onViewPlayback: () -> Unit
+    onViewPlayback: () -> Unit,
+    onViewCustomPlayback: ((Long, Long) -> Unit)? = null
 ) {
+    BackHandler { onBack() }
+
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val isMetric = viewModel.sessionManager.unitSystem == "metric"
+    val geofences by viewModel.geofences.collectAsState()
 
     var reportTimeframe by remember { mutableStateOf("Today") }
-    var activeSubTab by remember { mutableStateOf("Overview") }
+    var selectedReportType by remember { mutableStateOf(ReportType.SUMMARY) }
     val reportState = rememberReportState(viewModel, coroutineScope)
     var anomalyDismissed by remember(device.id, reportTimeframe) { mutableStateOf(false) }
 
-    // Fetch report data asynchronously using ReportStateHolder
+    val isMonthly = reportTimeframe == "Monthly"
+    val isCustom = reportTimeframe == "Custom"
+    val customRangeDisplay = TelemetrySanitizerService.formatCustomRangeLabel(
+        reportState.customStartMillis,
+        reportState.customEndMillis
+    )
+    val effectiveTimeframeLabel = if (isCustom) "Custom ($customRangeDisplay)" else reportTimeframe
+
+    // Fetch eagerly for Today & Weekly; switch cleanly to selective report-mode chooser for Monthly or date/time picker for Custom
     LaunchedEffect(device.id, reportTimeframe) {
-        reportState.load(device.id, reportTimeframe)
+        when (reportTimeframe) {
+            "Monthly" -> reportState.prepareMonthlyMode(device.id)
+            "Custom" -> reportState.prepareCustomMode(device.id)
+            else -> reportState.load(device.id, reportTimeframe)
+        }
     }
+
+    // Keep Positions lazy-loaded on demand when user selects Positions tab in Today/Weekly or after Custom is loaded
+    LaunchedEffect(device.id, reportTimeframe, selectedReportType, reportState.hasLoadedCustomReport) {
+        if (!isMonthly &&
+            (!isCustom || reportState.hasLoadedCustomReport) &&
+            selectedReportType == ReportType.POSITIONS &&
+            !reportState.isReportTypeLoaded(ReportType.POSITIONS, reportTimeframe)
+        ) {
+            reportState.loadPositionsIfNeeded(device.id, reportTimeframe)
+        }
+    }
+
+    val isActiveSectionLoaded = reportState.isReportTypeLoaded(selectedReportType, reportTimeframe)
+    val showPendingMonthlyChooser = isMonthly && !isActiveSectionLoaded && !(reportState.isLoading && !reportState.isCacheHit)
+    val showPendingCustomPrompt = isCustom && !reportState.hasLoadedCustomReport && !(reportState.isLoading && !reportState.isCacheHit)
 
     val totalDistance = if (reportState.isLoading && !reportState.isCacheHit) "--" else reportState.formattedTotalDistance(isMetric)
     val avgSpeed = if (reportState.isLoading && !reportState.isCacheHit) "--" else reportState.formattedAverageSpeed(isMetric)
@@ -111,14 +174,15 @@ fun DeviceReportPage(
                 IconButton(
                     onClick = onBack,
                     modifier = Modifier
-                        .size(36.dp)
+                        .size(48.dp)
                         .background(MC.Surface2, CircleShape)
+                        .testTag("report_back_button")
                 ) {
                     Icon(
-                        imageVector = Icons.Default.ArrowBack,
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                         contentDescription = "Back to Fleet",
                         tint = MC.TextPrimary,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
@@ -158,7 +222,7 @@ fun DeviceReportPage(
                         color = if (isOverdue) MC.StatusOffline else if (isDue) MC.StatusIdle else MC.StatusOnline
                     )
                     Text(
-                        text = "Current Odometer: ${String.format("%.1f", odoKm)} km (Limit: 5,000 km interval)",
+                        text = "Current Odometer: ${String.format(Locale.US, "%.1f", odoKm)} km (Limit: 5,000 km interval)",
                         color = MC.TextSecondary,
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.padding(top = 2.dp)
@@ -175,7 +239,10 @@ fun DeviceReportPage(
             Button(
                 onClick = onViewOnMap,
                 colors = ButtonDefaults.buttonColors(containerColor = MC.AccentPrimary),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("report_live_map_button"),
                 shape = RoundedCornerShape(8.dp)
             ) {
                 Icon(Icons.Default.LocationOn, contentDescription = null, tint = MC.TextPrimary, modifier = Modifier.size(16.dp))
@@ -189,9 +256,18 @@ fun DeviceReportPage(
             }
 
             Button(
-                onClick = onViewPlayback,
+                onClick = {
+                    if (isCustom && onViewCustomPlayback != null) {
+                        onViewCustomPlayback(reportState.customStartMillis, reportState.customEndMillis)
+                    } else {
+                        onViewPlayback()
+                    }
+                },
                 colors = ButtonDefaults.buttonColors(containerColor = MC.Surface2),
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("report_playback_button"),
                 shape = RoundedCornerShape(8.dp)
             ) {
                 Icon(Icons.Default.PlayArrow, contentDescription = null, tint = MC.TextPrimary, modifier = Modifier.size(16.dp))
@@ -205,7 +281,7 @@ fun DeviceReportPage(
             }
         }
 
-        // TIMEFRAME SELECTOR CHIP SEGMENTS (Today, Weekly, Monthly)
+        // TIMEFRAME SELECTOR CHIP SEGMENTS (Today, Weekly, Monthly, Custom)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -213,17 +289,19 @@ fun DeviceReportPage(
                 .padding(4.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            val options = listOf("Today", "Weekly", "Monthly")
+            val options = listOf("Today", "Weekly", "Monthly", "Custom")
             options.forEach { opt ->
                 val isSelected = reportTimeframe == opt
-                val amLabel = when(opt) {
+                val amLabel = when (opt) {
                     "Weekly" -> "ሳምንታዊ"
                     "Monthly" -> "ወርሃዊ"
+                    "Custom" -> "ብጁ"
                     else -> "ዛሬ"
                 }
-                val omLabel = when(opt) {
+                val omLabel = when (opt) {
                     "Weekly" -> "Torbee"
                     "Monthly" -> "Ji'a"
+                    "Custom" -> "Filannoo"
                     else -> "Har'a"
                 }
                 val displayLabel = if (appLanguage == "am") amLabel else if (appLanguage == "om") omLabel else opt
@@ -231,6 +309,7 @@ fun DeviceReportPage(
                 Box(
                     modifier = Modifier
                         .weight(1f)
+                        .defaultMinSize(minHeight = 48.dp)
                         .background(
                             if (isSelected) MC.AccentPrimary else Color.Transparent,
                             RoundedCornerShape(8.dp)
@@ -240,6 +319,7 @@ fun DeviceReportPage(
                                 reportTimeframe = opt
                             }
                         }
+                        .testTag("timeframe_tab_${opt.lowercase(Locale.US)}")
                         .padding(vertical = 8.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -253,45 +333,137 @@ fun DeviceReportPage(
             }
         }
 
-        // SUB-TABS (Overview, Trips, Stops, Safety)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            listOf(
-                "Overview" to "Overview",
-                "Trips" to "Trips (${reportState.trips.size})",
-                "Stops" to "Stops (${reportState.stops.size})",
-                "Safety" to "Safety & Events"
-            ).forEach { (tabKey, tabLabel) ->
-                val active = activeSubTab == tabKey
-                FilterChip(
-                    selected = active,
-                    onClick = { activeSubTab = tabKey },
-                    label = { Text(tabLabel, style = MaterialTheme.typography.labelSmall, fontWeight = if (active) FontWeight.Bold else FontWeight.Normal) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MC.AccentPrimary,
-                        selectedLabelColor = MC.TextPrimary,
-                        containerColor = MC.Surface2,
-                        labelColor = MC.TextSecondary
-                    ),
-                    border = null,
-                    shape = RoundedCornerShape(8.dp)
-                )
+        // TRACCAR REPORT TYPES BAR (9 Report Views: Summary, Trips, Stops, Events, Geofences, Positions, Chart, Combined, Replay)
+        ReportTypeSelectorBar(
+            selectedType = selectedReportType,
+            isMonthlyMode = isMonthly,
+            loadedTypes = reportState.loadedReportTypes,
+            reportState = reportState,
+            onSelectType = { type ->
+                selectedReportType = type
+                reportState.selectedReportType = type
+                if (!isMonthly && type == ReportType.REPLAY) {
+                    if (isCustom && onViewCustomPlayback != null) {
+                        onViewCustomPlayback(reportState.customStartMillis, reportState.customEndMillis)
+                    } else {
+                        onViewPlayback()
+                    }
+                }
             }
-        }
+        )
 
         // SCROLLABLE METRICS & EVENT RECORDS
         if (reportState.isLoading && !reportState.isCacheHit) {
-            ReportSkeletonLoader(modifier = Modifier.weight(1f))
+            ReportSkeletonLoader(
+                modifier = Modifier.weight(1f),
+                statusMessage = when {
+                    isMonthly -> "Querying Monthly ${selectedReportType.title}..."
+                    isCustom -> "Loading all reports for $customRangeDisplay..."
+                    else -> null
+                }
+            )
+        } else if (showPendingMonthlyChooser || (isMonthly && selectedReportType == ReportType.REPLAY)) {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                item {
+                    MonthlyReportModeChooserCard(
+                        deviceName = device.name,
+                        selectedType = selectedReportType,
+                        loadedTypes = reportState.loadedReportTypes,
+                        isLoading = reportState.isLoading,
+                        onShowSelectedReport = {
+                            reportState.loadMonthlyReportType(device.id, selectedReportType) {
+                                viewModel.triggerFeedback("Loaded Monthly ${selectedReportType.title} for ${device.name}")
+                            }
+                        },
+                        onOpenReplay = onViewPlayback
+                    )
+                }
+            }
+        } else if (showPendingCustomPrompt) {
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                item {
+                    CustomDateTimeRangeCard(
+                        startMillis = reportState.customStartMillis,
+                        endMillis = reportState.customEndMillis,
+                        onStartMillisChanged = { reportState.customStartMillis = it },
+                        onEndMillisChanged = { reportState.customEndMillis = it },
+                        isLoading = reportState.isLoading,
+                        hasLoaded = false,
+                        onLoadReports = {
+                            reportState.loadCustomRange(device.id) {
+                                viewModel.triggerFeedback("Loaded all reports for $customRangeDisplay")
+                            }
+                        }
+                    )
+                }
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MC.Surface2),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Default.Info, contentDescription = null, tint = MC.AccentPrimary, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Choose a specific Start and End date & time above, then tap 'Load Custom Reports' to fetch Summary, Trips, Stops, Events, Geofences, Chart, Combined, and Positions.",
+                                color = MC.TextSecondary,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
+                }
+            }
         } else {
             LazyColumn(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Anomaly Banner at top of report
+                if (isCustom) {
+                    item {
+                        CustomDateTimeRangeCard(
+                            startMillis = reportState.customStartMillis,
+                            endMillis = reportState.customEndMillis,
+                            onStartMillisChanged = { reportState.customStartMillis = it },
+                            onEndMillisChanged = { reportState.customEndMillis = it },
+                            isLoading = reportState.isLoading,
+                            hasLoaded = true,
+                            onLoadReports = {
+                                reportState.loadCustomRange(device.id) {
+                                    viewModel.triggerFeedback("Refreshed all reports for $customRangeDisplay")
+                                }
+                            }
+                        )
+                    }
+                }
+
+                if (isMonthly) {
+                    item {
+                        MonthlyStatusHeaderBar(
+                            selectedType = selectedReportType,
+                            loadedTypes = reportState.loadedReportTypes,
+                            isLoading = reportState.isLoading,
+                            onRefreshActiveType = {
+                                reportState.loadMonthlyReportType(
+                                    deviceId = device.id,
+                                    reportType = selectedReportType,
+                                    forceRefresh = true
+                                )
+                            }
+                        )
+                    }
+                }
+
+                // Anomaly Banner at top of report (shown once relevant trip/event metrics exist)
                 val speedingCountNum = speedingViolations.toIntOrNull() ?: 0
                 val geofenceCountNum = geofenceBreaks.toIntOrNull() ?: 0
                 if (!anomalyDismissed && (speedingCountNum > 0 || geofenceCountNum > 0)) {
@@ -299,597 +471,404 @@ fun DeviceReportPage(
                         ReportAnomalyBanner(
                             speedingViolationsCount = speedingCountNum,
                             geofenceBreaksCount = geofenceCountNum,
-                            onViewSafetyTab = { activeSubTab = "Safety" },
+                            onViewSafetyTab = {
+                                selectedReportType = ReportType.EVENTS
+                                reportState.selectedReportType = ReportType.EVENTS
+                                if (isMonthly) {
+                                    reportState.loadMonthlyReportType(device.id, ReportType.EVENTS)
+                                }
+                            },
                             onDismiss = { anomalyDismissed = true }
                         )
                     }
                 }
 
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    MetricBox(
-                        title = if (appLanguage == "am") "ጠቅላላ ርቀት" else "Total Distance",
-                        value = totalDistance,
-                        color = MC.AccentPrimary,
-                        modifier = Modifier.weight(1f)
-                    )
-                    MetricBox(
-                        title = if (appLanguage == "am") "የተቃጠለ ነዳጅ" else "Fuel Spent",
-                        value = String.format(Locale.US, "%.1f L", spentFuelLiters),
-                        color = MC.StatusOnline,
-                        modifier = Modifier.weight(1f)
-                    )
-                    MetricBox(
-                        title = if (appLanguage == "am") "የሞተር ሰዓት" else "Engine Runtime",
-                        value = engineRuntime,
-                        color = MC.AccentPrimary,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
+                val showAggregateKpis = !isMonthly ||
+                    selectedReportType == ReportType.SUMMARY ||
+                    selectedReportType == ReportType.COMBINED ||
+                    selectedReportType == ReportType.CHART ||
+                    ReportType.SUMMARY in reportState.loadedReportTypes
 
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    MetricBox(
-                        title = if (appLanguage == "am") "አማካይ ፍጥነት" else "Avg Speed",
-                        value = avgSpeed,
-                        color = MC.StatusIdle,
-                        modifier = Modifier.weight(1f)
-                    )
-                    MetricBox(
-                        title = if (appLanguage == "am") "ከፍተኛ ፍጥነት" else "Max Speed",
-                        value = maxSpeed,
-                        color = MC.StatusIdle,
-                        modifier = Modifier.weight(1f)
-                    )
-                    MetricBox(
-                        title = if (appLanguage == "am") "ፍጥነት ማለፍ" else "Violations",
-                        value = speedingViolations,
-                        color = if ((speedingViolations.toIntOrNull() ?: 0) > 0) MC.StatusOffline else MC.StatusOnline,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-
-            item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = {
-                            val activeLabel = reportTimeframe
-                            val reportText = buildString {
-                                appendLine("=========================================")
-                                appendLine("       FLEET TELEMATICS REPORT           ")
-                                appendLine("=========================================")
-                                appendLine("Device Name : ${device.name}")
-                                appendLine("IMEI        : ${device.uniqueId}")
-                                appendLine("Report Type : $activeLabel")
-                                appendLine("Generated   : ${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())}")
-                                appendLine("-----------------------------------------")
-                                appendLine("TELEMETRICS SUMMARY:")
-                                appendLine(" • Distance: $totalDistance")
-                                appendLine(" • Fuel Spent: ${String.format(Locale.US, "%.1f L", spentFuelLiters)}")
-                                appendLine(" • Engine Hours: $engineRuntime")
-                                appendLine(" • Avg Velocity: $avgSpeed")
-                                appendLine(" • Peak Speed: $maxSpeed")
-                                appendLine(" • Speeding Violations: $speedingViolations")
-                                appendLine(" • Geofence Breaks: $geofenceBreaks")
-                                appendLine(" • Completed Trips: ${reportState.trips.size}")
-                                appendLine(" • Logged Stops: ${reportState.stops.size}")
-                                appendLine("-----------------------------------------")
-                                if (reportState.trips.isNotEmpty()) {
-                                    appendLine("TRIP BREAKDOWNS:")
-                                    reportState.trips.forEachIndexed { i, trip ->
-                                        appendLine(" Trip #${i + 1} (${trip.timeRangeFormatted}): ${trip.startAddress ?: "Origin"} -> ${trip.endAddress ?: "Destination"}")
-                                        appendLine("   Duration: ${trip.durationFormatted} | Distance: ${String.format(Locale.US, "%.1f km", trip.distanceKm)} | Driver: ${trip.driverName ?: "N/A"}")
-                                    }
-                                }
-                                appendLine("=========================================")
-                            }
-
-                            val sendIntent = Intent().apply {
-                                action = Intent.ACTION_SEND
-                                putExtra(Intent.EXTRA_TITLE, "Asset Telematics - ${device.name}")
-                                putExtra(Intent.EXTRA_SUBJECT, "Asset Telematics - ${device.name}")
-                                putExtra(Intent.EXTRA_TEXT, reportText)
-                                type = "text/plain"
-                            }
-                            context.startActivity(Intent.createChooser(sendIntent, "Export Telematic Report"))
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = MC.Surface2),
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(vertical = 8.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.Share,
-                            contentDescription = "Share text report",
-                            tint = MC.TextPrimary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (appLanguage == "am") "ጽሑፍ አጋራ" else if (appLanguage == "om") "Barreeffama Qoodi" else "Share Text",
-                            color = MC.TextPrimary,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold
-                        )
+                if (showAggregateKpis) {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            MetricBox(
+                                title = if (appLanguage == "am") "ጠቅላላ ርቀት" else "Total Distance",
+                                value = totalDistance,
+                                color = MC.AccentPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MetricBox(
+                                title = if (appLanguage == "am") "የተቃጠለ ነዳጅ" else "Fuel Spent",
+                                value = String.format(Locale.US, "%.1f L", spentFuelLiters),
+                                color = MC.StatusOnline,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MetricBox(
+                                title = if (appLanguage == "am") "የሞተር ሰዓት" else "Engine Runtime",
+                                value = engineRuntime,
+                                color = MC.AccentPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
 
-                    Button(
-                        onClick = {
-                            coroutineScope.launch {
-                                val pdfFile = withContext(Dispatchers.Default) {
-                                    generatePdfReport(
-                                        context = context,
-                                        device = device,
-                                        reportTimeframe = reportTimeframe,
-                                        totalDistance = totalDistance,
-                                        avgSpeed = avgSpeed,
-                                        maxSpeed = maxSpeed,
-                                        spentFuel = String.format(Locale.US, "%.1f L", spentFuelLiters),
-                                        engineHours = engineRuntime,
-                                        speedingViolations = speedingViolations,
-                                        geofenceBreaks = geofenceBreaks,
-                                        trips = reportState.trips,
-                                        stops = reportState.stops,
-                                        events = reportState.events
-                                    )
-                                }
-                                if (pdfFile != null) {
-                                    sharePdfReport(context, pdfFile, device.name)
-                                }
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = MC.StatusOnline),
-                        modifier = Modifier.weight(1.2f),
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(vertical = 8.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.List,
-                            contentDescription = "Export PDF report",
-                            tint = MC.TextPrimary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (appLanguage == "am") "PDF አውርድ" else if (appLanguage == "om") "PDF Buusi" else "Export PDF",
-                            color = MC.TextPrimary,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold
-                        )
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            MetricBox(
+                                title = if (appLanguage == "am") "አማካይ ፍጥነት" else "Avg Speed",
+                                value = avgSpeed,
+                                color = MC.StatusIdle,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MetricBox(
+                                title = if (appLanguage == "am") "ከፍተኛ ፍጥነት" else "Max Speed",
+                                value = maxSpeed,
+                                color = MC.StatusIdle,
+                                modifier = Modifier.weight(1f)
+                            )
+                            MetricBox(
+                                title = if (appLanguage == "am") "ፍጥነት ማለፍ" else "Violations",
+                                value = speedingViolations,
+                                color = if ((speedingViolations.toIntOrNull() ?: 0) > 0) MC.StatusOffline else MC.StatusOnline,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
                 }
-            }
 
-            // Daily Trend Bar Chart for Weekly/Monthly
-            val periodRep = reportState.periodReport
-            if (periodRep != null && periodRep.dailyBreakdown.isNotEmpty()) {
                 item {
-                    DailyTrendBarChart(
-                        dailyBreakdown = periodRep.dailyBreakdown,
-                        isMetric = isMetric
-                    )
-                }
-            }
-
-            when (activeSubTab) {
-                "Trips" -> {
-                    val displayTrips = reportState.trips.take(10)
-                    item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Trips Log (${reportState.trips.size} Total)",
-                                color = MC.TextPrimary,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                            if (reportState.trips.size > 10) {
-                                Text(
-                                    text = "Showing 10 recent",
-                                    color = MC.AccentPrimary,
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            }
-                        }
-                    }
-                    if (reportState.trips.isEmpty()) {
-                        item {
-                            EmptyStateView(
-                                icon = Icons.Default.DirectionsCar,
-                                title = "No trips logged",
-                                subtitle = "No recorded journeys found for $reportTimeframe.",
-                                modifier = Modifier.padding(vertical = 16.dp)
-                            )
-                        }
-                    } else {
-                        items(displayTrips) { trip ->
-                            val idx = reportState.trips.indexOf(trip)
-                            Card(
-                                colors = CardDefaults.cardColors(containerColor = MC.Surface1),
-                                shape = RoundedCornerShape(8.dp),
-                                elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(1.dp)
-                                ) {
-                                    // Row 1: Header + Metrics
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = "Trip #${if (idx >= 0) idx + 1 else 1} • ${trip.durationFormatted}",
-                                            color = MC.AccentPrimary,
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Text(
-                                            text = "${UnitFormatter.distance(trip.distanceKm, isMetric)} (${UnitFormatter.speed(trip.averageSpeedKmh, isMetric)})",
-                                            color = MC.StatusOnline,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-
-                                    // Row 2: Origin Location & Time
-                                    Text(
-                                        text = "From: ${trip.startAddress ?: "Origin Terminal"} (${trip.startTimeFormatted})",
-                                        color = MC.TextPrimary,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 1
-                                    )
-
-                                    // Row 3: Destination Location & Time
-                                    Text(
-                                        text = "To: ${trip.endAddress ?: "Destination Facility"} (${trip.endTimeFormatted})",
-                                        color = MC.TextPrimary,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 1
-                                    )
-
-                                    trip.driverName?.let {
-                                        Text(
-                                            text = "Driver: $it",
-                                            color = MC.StatusIdle,
-                                            style = MaterialTheme.typography.labelSmall
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        if (reportState.trips.size > 10) {
-                            item {
-                                Card(
-                                    colors = CardDefaults.cardColors(containerColor = MC.Surface2),
-                                    shape = RoundedCornerShape(6.dp),
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                                ) {
-                                    Text(
-                                        text = "Showing 10 of ${reportState.trips.size} trips. Full trip logs available in Export PDF.",
-                                        color = MC.TextSecondary,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                "Stops" -> {
-                    val displayStops = reportState.stops.take(10)
-                    item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Stops Log (${reportState.stops.size} Total)",
-                                color = MC.TextPrimary,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
-                            )
-                            if (reportState.stops.size > 10) {
-                                Text(
-                                    text = "Showing 10 recent",
-                                    color = MC.AccentPrimary,
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            }
-                        }
-                    }
-                    if (reportState.stops.isEmpty()) {
-                        item {
-                            EmptyStateView(
-                                icon = Icons.Default.Place,
-                                title = "No stops recorded",
-                                subtitle = "No parking or idling stops logged for $reportTimeframe.",
-                                modifier = Modifier.padding(vertical = 16.dp)
-                            )
-                        }
-                    } else {
-                        items(displayStops) { stop ->
-                            val idx = reportState.stops.indexOf(stop)
-                            Card(
-                                colors = CardDefaults.cardColors(containerColor = MC.Surface1),
-                                shape = RoundedCornerShape(8.dp),
-                                elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(1.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Text(
-                                                text = if (stop.wasIdling) "Engine Idling" else "Parked",
-                                                color = if (stop.wasIdling) MC.StatusIdle else MC.StatusOnline,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                            Text(
-                                                text = "Stop #${if (idx >= 0) idx + 1 else 1}",
-                                                color = MC.TextSecondary,
-                                                style = MaterialTheme.typography.labelSmall
-                                            )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                val activeLabel = if (isMonthly) "$effectiveTimeframeLabel (${selectedReportType.title})" else effectiveTimeframeLabel
+                                val reportText = buildString {
+                                    appendLine("=========================================")
+                                    appendLine("       FLEET TELEMATICS REPORT           ")
+                                    appendLine("=========================================")
+                                    appendLine("Device Name : ${device.name}")
+                                    appendLine("IMEI        : ${device.uniqueId}")
+                                    appendLine("Report Type : $activeLabel")
+                                    appendLine("Generated   : ${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())}")
+                                    appendLine("-----------------------------------------")
+                                    appendLine("TELEMETRICS SUMMARY:")
+                                    appendLine(" • Distance: $totalDistance")
+                                    appendLine(" • Fuel Spent: ${String.format(Locale.US, "%.1f L", spentFuelLiters)}")
+                                    appendLine(" • Engine Hours: $engineRuntime")
+                                    appendLine(" • Avg Velocity: $avgSpeed")
+                                    appendLine(" • Peak Speed: $maxSpeed")
+                                    appendLine(" • Speeding Violations: $speedingViolations")
+                                    appendLine(" • Geofence Breaks: $geofenceBreaks")
+                                    appendLine(" • Completed Trips: ${reportState.trips.size}")
+                                    appendLine(" • Logged Stops: ${reportState.stops.size}")
+                                    appendLine("-----------------------------------------")
+                                    if (reportState.trips.isNotEmpty()) {
+                                        appendLine("TRIP BREAKDOWNS:")
+                                        reportState.trips.forEachIndexed { i, trip ->
+                                            appendLine(" Trip #${i + 1} (${trip.timeRangeFormatted}): ${trip.startAddress ?: "Origin"} -> ${trip.endAddress ?: "Destination"}")
+                                            appendLine("   Duration: ${trip.durationFormatted} | Distance: ${String.format(Locale.US, "%.1f km", trip.distanceKm)} | Driver: ${trip.driverName ?: "N/A"}")
                                         }
-                                        Text(
-                                            text = stop.durationFormatted,
-                                            color = MC.StatusIdle,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = FontWeight.Bold
-                                        )
                                     }
-
-                                    Text(
-                                        text = stop.address ?: "Facility Staging Area",
-                                        color = MC.TextPrimary,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        maxLines = 1
-                                    )
-                                    Text(
-                                        text = stop.timeRangeFormatted,
-                                        color = MC.TextTertiary,
-                                        style = MaterialTheme.typography.labelSmall
-                                    )
+                                    appendLine("=========================================")
                                 }
-                            }
+
+                                val sendIntent = Intent().apply {
+                                    action = Intent.ACTION_SEND
+                                    putExtra(Intent.EXTRA_TITLE, "Asset Telematics - ${device.name}")
+                                    putExtra(Intent.EXTRA_SUBJECT, "Asset Telematics - ${device.name}")
+                                    putExtra(Intent.EXTRA_TEXT, reportText)
+                                    type = "text/plain"
+                                }
+                                context.startActivity(Intent.createChooser(sendIntent, "Export Telematic Report"))
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = MC.Surface2),
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("report_share_text_button"),
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(vertical = 8.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Share,
+                                contentDescription = "Share text report",
+                                tint = MC.TextPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (appLanguage == "am") "ጽሑፍ አጋራ" else if (appLanguage == "om") "Barreeffama Qoodi" else "Share Text",
+                                color = MC.TextPrimary,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
 
-                        if (reportState.stops.size > 10) {
-                            item {
-                                Card(
-                                    colors = CardDefaults.cardColors(containerColor = MC.Surface2),
-                                    shape = RoundedCornerShape(6.dp),
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
-                                ) {
-                                    Text(
-                                        text = "Showing 10 of ${reportState.stops.size} stops. Full stops log available in Export PDF.",
-                                        color = MC.TextSecondary,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-                                    )
+                        Button(
+                            onClick = {
+                                coroutineScope.launch {
+                                    val pdfFile = withContext(Dispatchers.Default) {
+                                        generatePdfReport(
+                                            context = context,
+                                            device = device,
+                                            reportTimeframe = if (isMonthly) "${reportTimeframe}_${selectedReportType.shortTitle}" else effectiveTimeframeLabel,
+                                            totalDistance = totalDistance,
+                                            avgSpeed = avgSpeed,
+                                            maxSpeed = maxSpeed,
+                                            spentFuel = String.format(Locale.US, "%.1f L", spentFuelLiters),
+                                            engineHours = engineRuntime,
+                                            speedingViolations = speedingViolations,
+                                            geofenceBreaks = geofenceBreaks,
+                                            trips = reportState.trips,
+                                            stops = reportState.stops,
+                                            events = reportState.events
+                                        )
+                                    }
+                                    if (pdfFile != null) {
+                                        sharePdfReport(context, pdfFile, device.name)
+                                    }
                                 }
-                            }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = MC.StatusOnline),
+                            modifier = Modifier
+                                .weight(1.2f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("report_export_pdf_button"),
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(vertical = 8.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.List,
+                                contentDescription = "Export PDF report",
+                                tint = MC.TextPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (appLanguage == "am") "PDF አውርድ" else if (appLanguage == "om") "PDF Buusi" else "Export PDF",
+                                color = MC.TextPrimary,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                     }
                 }
-                "Safety" -> {
-                    val displayEvents = reportState.events.take(10)
-                    item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Safety Alarms (${reportState.events.size} Total)",
-                                color = MC.TextPrimary,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
+
+                when (selectedReportType) {
+                    ReportType.TRIPS -> {
+                        item {
+                            TripsReportSection(
+                                trips = reportState.trips,
+                                isMetric = isMetric,
+                                timeframeLabel = effectiveTimeframeLabel
                             )
-                            if (reportState.events.size > 10) {
-                                Text(
-                                    text = "Showing 10 recent",
-                                    color = MC.AccentPrimary,
-                                    style = MaterialTheme.typography.labelSmall
+                        }
+                    }
+                    ReportType.STOPS -> {
+                        item {
+                            StopsReportSection(
+                                stops = reportState.stops,
+                                timeframeLabel = effectiveTimeframeLabel
+                            )
+                        }
+                    }
+                    ReportType.EVENTS -> {
+                        item {
+                            EventsReportSection(
+                                events = reportState.events,
+                                timeframeLabel = effectiveTimeframeLabel
+                            )
+                        }
+                    }
+                    ReportType.GEOFENCES -> {
+                        item {
+                            GeofencesReportSection(
+                                events = reportState.events,
+                                geofences = geofences,
+                                timeframeLabel = effectiveTimeframeLabel
+                            )
+                        }
+                    }
+                    ReportType.POSITIONS -> {
+                        item {
+                            PositionsReportSection(
+                                positions = reportState.route,
+                                isMetric = isMetric,
+                                timeframeLabel = effectiveTimeframeLabel
+                            )
+                        }
+                    }
+                    ReportType.CHART -> {
+                        item {
+                            TelemetryChartReportSection(
+                                dailyBreakdown = reportState.periodReport?.dailyBreakdown.orEmpty(),
+                                positions = reportState.route,
+                                isMetric = isMetric,
+                                timeframeLabel = effectiveTimeframeLabel
+                            )
+                        }
+                    }
+                    ReportType.COMBINED -> {
+                        item {
+                            CombinedReportSection(
+                                reportState = reportState,
+                                deviceName = device.name,
+                                isMetric = isMetric,
+                                timeframeLabel = effectiveTimeframeLabel
+                            )
+                        }
+                    }
+                    else -> {
+                        // SUMMARY (Default Overview)
+                        val periodRep = reportState.periodReport
+                        if (periodRep != null && periodRep.dailyBreakdown.isNotEmpty()) {
+                            item {
+                                DailyTrendBarChart(
+                                    dailyBreakdown = periodRep.dailyBreakdown,
+                                    isMetric = isMetric
                                 )
                             }
                         }
-                    }
-                    if (reportState.events.isEmpty()) {
+
                         item {
-                            EmptyStateView(
-                                icon = Icons.Default.CheckCircle,
-                                title = "Clean Safety Record",
-                                subtitle = "No safety violations or geofence breaches for $reportTimeframe.",
-                                modifier = Modifier.padding(vertical = 16.dp)
+                            Text(
+                                text = if (appLanguage == "am") "አጠቃላይ የቴሌማቲክስ ማጠቃለያ" else if (appLanguage == "om") "Cuunfaa Teessuma Telematics" else "Executive Telematics Summary",
+                                color = MC.TextPrimary,
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.padding(top = 4.dp)
                             )
                         }
-                    } else {
-                        items(displayEvents) { evt ->
+
+                        item {
                             Card(
                                 colors = CardDefaults.cardColors(containerColor = MC.Surface1),
-                                shape = RoundedCornerShape(8.dp),
-                                elevation = CardDefaults.cardElevation(defaultElevation = 0.5.dp),
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)
+                                elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(Icons.Default.Warning, contentDescription = null, tint = MC.StatusOffline, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(evt.type, color = MC.TextPrimary, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
-                                        Text(evt.eventTimeFormatted, color = MC.TextTertiary, style = MaterialTheme.typography.labelSmall)
+                                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("Fleet Asset", color = MC.TextSecondary, style = MaterialTheme.typography.bodySmall)
+                                        Text(device.name, color = MC.TextPrimary, style = MaterialTheme.typography.titleSmall)
+                                    }
+                                    HorizontalDivider(color = MC.Surface3)
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("Logged Trips", color = MC.TextSecondary, style = MaterialTheme.typography.bodySmall)
+                                        Text(
+                                            text = if (isMonthly && ReportType.TRIPS !in reportState.loadedReportTypes) "Select Trips to load" else "${reportState.trips.size} completed",
+                                            color = MC.AccentPrimary,
+                                            style = MaterialTheme.typography.titleSmall
+                                        )
+                                    }
+                                    HorizontalDivider(color = MC.Surface3)
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("Stops & Parked Periods", color = MC.TextSecondary, style = MaterialTheme.typography.bodySmall)
+                                        Text(
+                                            text = if (isMonthly && ReportType.STOPS !in reportState.loadedReportTypes) "Select Stops to load" else "${reportState.stops.size} logged",
+                                            color = MC.StatusOnline,
+                                            style = MaterialTheme.typography.titleSmall
+                                        )
+                                    }
+                                    HorizontalDivider(color = MC.Surface3)
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text("Safety Alerts & Geofences", color = MC.TextSecondary, style = MaterialTheme.typography.bodySmall)
+                                        Text(
+                                            text = if (isMonthly && ReportType.EVENTS !in reportState.loadedReportTypes) "Select Events to load" else "${reportState.events.size} alerts",
+                                            color = if (reportState.events.isNotEmpty()) MC.StatusOffline else MC.StatusOnline,
+                                            style = MaterialTheme.typography.titleSmall
+                                        )
                                     }
                                 }
                             }
                         }
 
-                        if (reportState.events.size > 10) {
+                        if (periodRep != null && periodRep.dailyBreakdown.isNotEmpty()) {
+                            item {
+                                DailyBreakdownTable(
+                                    dailyBreakdown = periodRep.dailyBreakdown,
+                                    isMetric = isMetric
+                                )
+                            }
+                        }
+
+                        if (reportState.trips.isNotEmpty()) {
+                            item {
+                                Text(
+                                    text = if (appLanguage == "am") "የቅርብ ጊዜ ጉዞ ማጠቃለያ" else "Recent Trip Highlight",
+                                    color = MC.TextPrimary,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    modifier = Modifier.padding(top = 6.dp)
+                                )
+                            }
+                            val latestTrip = reportState.trips.first()
                             item {
                                 Card(
                                     colors = CardDefaults.cardColors(containerColor = MC.Surface2),
-                                    shape = RoundedCornerShape(6.dp),
-                                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text(
-                                        text = "Showing 10 of ${reportState.events.size} alerts. Full alerts history available in Export PDF.",
-                                        color = MC.TextSecondary,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-                                    )
+                                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                            Text("${latestTrip.startAddress ?: "Origin"} -> ${latestTrip.endAddress ?: "Destination"}", color = MC.TextPrimary, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                                            Text(latestTrip.durationFormatted, color = MC.StatusOnline, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+                                        }
+                                        Text("Distance: ${UnitFormatter.distance(latestTrip.distanceKm, isMetric)} • Avg Speed: ${UnitFormatter.speed(latestTrip.averageSpeedKmh, isMetric)}", color = MC.TextSecondary, style = MaterialTheme.typography.labelSmall)
+                                    }
                                 }
                             }
                         }
-                    }
-                }
-                else -> {
-                    item {
-                        Text(
-                            text = if (appLanguage == "am") "አጠቃላይ የቴሌማቲክስ ማጠቃለያ" else if (appLanguage == "om") "Cuunfaa Teessuma Telematics" else "Executive Telematics Summary",
-                            color = MC.TextPrimary,
-                            style = MaterialTheme.typography.titleSmall,
-                            modifier = Modifier.padding(top = 6.dp)
-                        )
-                    }
 
-                    item {
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MC.Surface1),
-                            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text("Fleet Asset", color = MC.TextSecondary, style = MaterialTheme.typography.bodySmall)
-                                    Text(device.name, color = MC.TextPrimary, style = MaterialTheme.typography.titleSmall)
-                                }
-                                HorizontalDivider(color = MC.Surface3)
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text("Logged Trips", color = MC.TextSecondary, style = MaterialTheme.typography.bodySmall)
-                                    Text("${reportState.trips.size} completed", color = MC.AccentPrimary, style = MaterialTheme.typography.titleSmall)
-                                }
-                                HorizontalDivider(color = MC.Surface3)
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text("Stops & Parked Periods", color = MC.TextSecondary, style = MaterialTheme.typography.bodySmall)
-                                    Text("${reportState.stops.size} logged", color = MC.StatusOnline, style = MaterialTheme.typography.titleSmall)
-                                }
-                                HorizontalDivider(color = MC.Surface3)
-
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text("Safety Alerts & Geofences", color = MC.TextSecondary, style = MaterialTheme.typography.bodySmall)
-                                    Text(
-                                        "${reportState.events.size} alerts",
-                                        color = if (reportState.events.isNotEmpty()) MC.StatusOffline else MC.StatusOnline,
-                                        style = MaterialTheme.typography.titleSmall
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    val periodRepOverview = reportState.periodReport
-                    if (periodRepOverview != null && periodRepOverview.dailyBreakdown.isNotEmpty()) {
-                        item {
-                            DailyBreakdownTable(
-                                dailyBreakdown = periodRepOverview.dailyBreakdown,
-                                isMetric = isMetric
-                            )
-                        }
-                    }
-
-                    if (reportState.trips.isNotEmpty()) {
-                        item {
-                            Text(
-                                text = if (appLanguage == "am") "የቅርብ ጊዜ ጉዞ ማጠቃለያ" else "Recent Trip Highlight",
-                                color = MC.TextPrimary,
-                                style = MaterialTheme.typography.titleSmall,
-                                modifier = Modifier.padding(top = 6.dp)
-                            )
-                        }
-                        val latestTrip = reportState.trips.first()
                         item {
                             Card(
                                 colors = CardDefaults.cardColors(containerColor = MC.Surface2),
                                 shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
                             ) {
-                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("${latestTrip.startAddress ?: "Origin"} -> ${latestTrip.endAddress ?: "Destination"}", color = MC.TextPrimary, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                                        Text(latestTrip.durationFormatted, color = MC.StatusOnline, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                                    }
-                                    Text("Distance: ${UnitFormatter.distance(latestTrip.distanceKm, isMetric)} • Avg Speed: ${UnitFormatter.speed(latestTrip.averageSpeedKmh, isMetric)}", color = MC.TextSecondary, style = MaterialTheme.typography.labelSmall)
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Default.Info, contentDescription = null, tint = MC.AccentPrimary, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = if (isMonthly) {
+                                            "Monthly reports query each report type on demand so summary metrics load fast. Switch report types above to load Trips, Stops, Events, Geofences, or Positions."
+                                        } else if (appLanguage == "am") {
+                                            "ዝርዝር የጉዞ፣ የማቆሚያ እና የደህንነት መዛግብት ከላይ ባሉት ንዑስ ክፍሎች ይገኛሉ። ሙሉውን ሪፖርት በፒዲኤፍ ማውረድ ይችላሉ።"
+                                        } else {
+                                            "Detailed trips, idle stops, positions, geofences, and events are organized under the report types above. Tap 'Export PDF' to export."
+                                        },
+                                        color = MC.TextSecondary,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
                                 }
-                            }
-                        }
-                    }
-
-                    item {
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = MC.Surface2),
-                            shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Default.Info, contentDescription = null, tint = MC.AccentPrimary, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = if (appLanguage == "am") "ዝርዝር የጉዞ፣ የማቆሚያ እና የደህንነት መዛግብት ከላይ ባሉት ንዑስ ክፍሎች ይገኛሉ። ሙሉውን ሪፖርት በፒዲኤፍ ማውረድ ይችላሉ።"
-                                    else "Detailed trips, idle stops, and security events are neatly organized under the tabs above. Tap 'Export PDF' to export the complete itemized dossier.",
-                                    color = MC.TextSecondary,
-                                    style = MaterialTheme.typography.bodySmall
-                                )
                             }
                         }
                     }
@@ -897,5 +876,4 @@ fun DeviceReportPage(
             }
         }
     }
-}
 }

@@ -18,6 +18,18 @@ interface TraccarApi {
         @Field("password") password: String
     ): User
 
+    @POST("api/session")
+    @FormUrlEncoded
+    suspend fun loginWithUsername(
+        @Field("username") username: String,
+        @Field("password") password: String
+    ): User
+
+    @GET("api/session")
+    suspend fun loginWithBasicAuth(
+        @Header("Authorization") authHeader: String
+    ): User
+
     @GET("api/session")
     suspend fun getCurrentSession(): User
 
@@ -65,6 +77,7 @@ interface TraccarApi {
     @GET("api/reports/summary")
     suspend fun getSummaryReport(
         @Query("deviceId") deviceId: Long? = null,
+        @Query("deviceId") deviceIds: List<Long>? = null,
         @Query("groupId") groupId: Long? = null,
         @Query("from") from: String,
         @Query("to") to: String,
@@ -166,9 +179,17 @@ interface TraccarApi {
                     val original = chain.request()
                     val hasCookie = TraccarCookieJar.loadForRequest(original.url).isNotEmpty()
                     val builder = original.newBuilder().header("Accept", "application/json")
-                    if (!hasCookie) {
-                        credentialsProvider()?.let { (email, pass) ->
-                            builder.header("Authorization", okhttp3.Credentials.basic(email, pass))
+                    val isPostSession = original.method.equals("POST", ignoreCase = true) &&
+                        original.url.encodedPath.contains("api/session")
+                    if (original.header("Authorization") == null && !isPostSession) {
+                        val isSessionPath = original.url.encodedPath.contains("api/session")
+                        if (!hasCookie || isSessionPath) {
+                            credentialsProvider()?.let { (email, pass) ->
+                                builder.header(
+                                    "Authorization",
+                                    okhttp3.Credentials.basic(email, pass, java.nio.charset.StandardCharsets.UTF_8)
+                                )
+                            }
                         }
                     }
                     chain.proceed(builder.build())

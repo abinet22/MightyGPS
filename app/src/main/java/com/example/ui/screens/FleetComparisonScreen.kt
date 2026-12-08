@@ -66,8 +66,14 @@ fun FleetComparisonScreen(
     var sortField by remember { mutableStateOf(ComparisonSortField.DISTANCE) }
     val rows = remember { mutableStateListOf<VehicleComparisonRow>() }
     var isRunning by remember { mutableStateOf(false) }
+    var isDetailFetching by remember { mutableStateOf(false) }
     var completedCount by remember { mutableStateOf(0) }
     var viewMode by remember { mutableStateOf(0) } // 0: Live Telemetry Table, 1: Historical Comparison
+
+    // Immediately prune deselected vehicles from rows to keep table and exports consistent
+    LaunchedEffect(selectedDeviceIds) {
+        rows.removeAll { row -> !selectedDeviceIds.contains(row.deviceId) }
+    }
 
     val selectedDevices = remember(devices, selectedDeviceIds) {
         devices.filter { selectedDeviceIds.contains(it.id) }
@@ -77,13 +83,13 @@ fun FleetComparisonScreen(
         selectedDevices.count { it.status.equals("online", ignoreCase = true) }
     }
 
-    val aggregateDistanceKm by remember(selectedDeviceIds) {
+    val aggregateDistanceKm by remember(selectedDeviceIds, rows) {
         derivedStateOf {
             rows.filter { selectedDeviceIds.contains(it.deviceId) }.sumOf { it.totalDistanceKm }
         }
     }
 
-    val sortedRows by remember(sortField) {
+    val sortedRows by remember(sortField, rows.toList()) {
         derivedStateOf {
             when (sortField) {
                 ComparisonSortField.DISTANCE -> rows.sortedByDescending { it.totalDistanceKm }
@@ -116,6 +122,26 @@ fun FleetComparisonScreen(
                     }
             } finally {
                 isRunning = false
+            }
+
+            // Automate background detail fetching (stops, alarms, idle duration)
+            if (rows.isNotEmpty()) {
+                isDetailFetching = true
+                val snapshot = rows.toList()
+                for (row in snapshot) {
+                    if (row.speedingViolations < 0 || row.stopCount < 0) {
+                        try {
+                            val detail = viewModel.queryFleetComparisonRowDetail(row.deviceId, periodType)
+                            val idx = rows.indexOfFirst { it.deviceId == row.deviceId }
+                            if (idx >= 0) {
+                                rows[idx] = detail
+                            }
+                        } catch (_: Exception) {
+                            // Keep fast row
+                        }
+                    }
+                }
+                isDetailFetching = false
             }
         }
     }
@@ -660,6 +686,33 @@ fun FleetComparisonScreen(
                                 Text("Calculate Aggregate Metrics", color = MC.TextPrimary, fontWeight = FontWeight.Bold)
                             }
                         }
+
+                        var isTestingBatchApi by remember { mutableStateOf(false) }
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    isTestingBatchApi = true
+                                    val testIds = if (selectedDeviceIds.isNotEmpty()) selectedDeviceIds.take(3).toList() else listOf(1L, 2L, 3L)
+                                    val (ok, logMsg) = viewModel.repository.testBatchApiCapability(testIds)
+                                    viewModel.triggerFeedback(logMsg)
+                                    isTestingBatchApi = false
+                                }
+                            },
+                            enabled = !isTestingBatchApi && !isRunning,
+                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MC.AccentSecondary),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            if (isTestingBatchApi) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), color = MC.AccentSecondary, strokeWidth = 2.dp)
+                                Spacer(Modifier.width(6.dp))
+                                Text("Testing Server...", color = MC.AccentSecondary, style = MaterialTheme.typography.labelSmall)
+                            } else {
+                                Icon(Icons.Default.Speed, contentDescription = null, tint = MC.AccentSecondary, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Test Traccar Batch Support (Logcat & Status)", color = MC.AccentSecondary, style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
                         if (isRunning) {
                             Spacer(Modifier.height(8.dp))
                             val progress = if (selectedDeviceIds.isNotEmpty()) completedCount.toFloat() / selectedDeviceIds.size.toFloat() else 0f
@@ -671,8 +724,21 @@ fun FleetComparisonScreen(
                             )
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "Loaded $completedCount of ${selectedDeviceIds.size} vehicles...",
+                                text = "Loading summaries: $completedCount of ${selectedDeviceIds.size} vehicles...",
                                 color = MC.TextSecondary,
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        } else if (isDetailFetching) {
+                            Spacer(Modifier.height(8.dp))
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth().height(3.dp),
+                                color = MC.StatusOnline,
+                                trackColor = MC.Surface2,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Enhancing report with stops & safety telemetry in background...",
+                                color = MC.StatusOnline,
                                 style = MaterialTheme.typography.labelSmall
                             )
                         }
@@ -721,7 +787,19 @@ fun FleetComparisonScreen(
                             onClick = {
                                 scope.launch {
                                     val uri = withContext(Dispatchers.IO) {
-                                        val csv = FleetComparisonManager.buildCsv(sortedRows, isMetric)
+                                        // Export with fully loaded rows snapshot, resolving any pending details
+                                        val exportRows = sortedRows.map { row ->
+                                            if (row.speedingViolations < 0 || row.stopCount < 0) {
+                                                try {
+                                                    viewModel.queryFleetComparisonRowDetail(row.deviceId, periodType)
+                                                } catch (_: Exception) {
+                                                    row
+                                                }
+                                            } else {
+                                                row
+                                            }
+                                        }
+                                        val csv = FleetComparisonManager.buildCsv(exportRows, isMetric)
                                         val file = File(context.cacheDir, "fleet_comparison.csv")
                                         FileOutputStream(file).use { it.write(csv.toByteArray()) }
                                         androidx.core.content.FileProvider.getUriForFile(context, "${context.packageName}.provider", file)
@@ -745,8 +823,19 @@ fun FleetComparisonScreen(
                         Button(
                             onClick = {
                                 scope.launch {
-                                    val pdfFile = withContext(Dispatchers.Default) {
-                                        generateFleetComparisonPdf(context, periodType.name, sortedRows, isMetric)
+                                    val pdfFile = withContext(Dispatchers.IO) {
+                                        val exportRows = sortedRows.map { row ->
+                                            if (row.speedingViolations < 0 || row.stopCount < 0) {
+                                                try {
+                                                    viewModel.queryFleetComparisonRowDetail(row.deviceId, periodType)
+                                                } catch (_: Exception) {
+                                                    row
+                                                }
+                                            } else {
+                                                row
+                                            }
+                                        }
+                                        generateFleetComparisonPdf(context, periodType.name, exportRows, isMetric)
                                     }
                                     if (pdfFile != null) sharePdfReport(context, pdfFile, "Fleet")
                                 }
@@ -763,51 +852,218 @@ fun FleetComparisonScreen(
 
                     Spacer(Modifier.height(10.dp))
 
-                    LazyColumn(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    // Structured Side-by-Side Comparison Table (Horizontally Scrollable)
+                    val tableScrollState = rememberScrollState()
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MC.Surface1),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
                     ) {
-                        items(sortedRows, key = { it.deviceId }) { row ->
-                            Card(
-                                colors = CardDefaults.cardColors(containerColor = MC.Surface1),
-                                shape = RoundedCornerShape(10.dp)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .horizontalScroll(tableScrollState)
+                        ) {
+                            // Table Header Row
+                            Row(
+                                modifier = Modifier
+                                    .background(MC.Surface2)
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.padding(12.dp)) {
-                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                        Text(row.deviceName, color = MC.TextPrimary, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                                        if (row.failed) {
-                                            Text("Failed to load", color = MC.StatusOffline, style = MaterialTheme.typography.labelSmall)
-                                        } else {
-                                            Text(
-                                                text = if (row.speedingViolations < 0) "Tap for details" else "${row.speedingViolations} violations",
-                                                color = if (row.speedingViolations < 0) MC.TextTertiary else if (row.speedingViolations > 0) MC.StatusOffline else MC.TextSecondary,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = if (row.speedingViolations > 0) FontWeight.Bold else FontWeight.Normal,
-                                                modifier = Modifier.clickable {
-                                                    if (row.speedingViolations < 0) {
-                                                        scope.launch {
-                                                            val detail = viewModel.queryFleetComparisonRowDetail(row.deviceId, periodType)
-                                                            val idx = rows.indexOfFirst { it.deviceId == row.deviceId }
-                                                            if (idx >= 0) rows[idx] = detail
-                                                        }
+                                Text(
+                                    text = "Vehicle",
+                                    modifier = Modifier.width(130.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MC.TextPrimary
+                                )
+                                Text(
+                                    text = "Distance",
+                                    modifier = Modifier.width(95.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MC.TextPrimary,
+                                    textAlign = TextAlign.End
+                                )
+                                Text(
+                                    text = "Avg Speed",
+                                    modifier = Modifier.width(90.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MC.TextPrimary,
+                                    textAlign = TextAlign.End
+                                )
+                                Text(
+                                    text = "Max Speed",
+                                    modifier = Modifier.width(90.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MC.TextPrimary,
+                                    textAlign = TextAlign.End
+                                )
+                                Text(
+                                    text = "Moving",
+                                    modifier = Modifier.width(85.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MC.TextPrimary,
+                                    textAlign = TextAlign.End
+                                )
+                                Text(
+                                    text = "Idle Time",
+                                    modifier = Modifier.width(85.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MC.TextPrimary,
+                                    textAlign = TextAlign.End
+                                )
+                                Text(
+                                    text = "Stops",
+                                    modifier = Modifier.width(75.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MC.TextPrimary,
+                                    textAlign = TextAlign.End
+                                )
+                                Text(
+                                    text = "Violations",
+                                    modifier = Modifier.width(85.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MC.TextPrimary,
+                                    textAlign = TextAlign.End
+                                )
+                                Text(
+                                    text = "Fuel (L)",
+                                    modifier = Modifier.width(80.dp),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MC.TextPrimary,
+                                    textAlign = TextAlign.End
+                                )
+                            }
+
+                            HorizontalDivider(color = MC.Surface3, thickness = 1.dp)
+
+                            // Table Data Rows
+                            LazyColumn(
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(vertical = 4.dp)
+                            ) {
+                                items(sortedRows, key = { it.deviceId }) { row ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                if (row.speedingViolations < 0 || row.stopCount < 0) {
+                                                    scope.launch {
+                                                        val detail = viewModel.queryFleetComparisonRowDetail(row.deviceId, periodType)
+                                                        val idx = rows.indexOfFirst { it.deviceId == row.deviceId }
+                                                        if (idx >= 0) rows[idx] = detail
                                                     }
                                                 }
-                                            )
-                                        }
-                                    }
-                                    if (!row.failed) {
-                                        Spacer(Modifier.height(6.dp))
-                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                            Text(UnitFormatter.distance(row.totalDistanceKm, isMetric), color = MC.AccentPrimary, style = MaterialTheme.typography.bodySmall)
-                                            Text(UnitFormatter.speed(row.avgSpeedKmh, isMetric) + " avg", color = MC.TextSecondary, style = MaterialTheme.typography.bodySmall)
-                                            Text(UnitFormatter.speed(row.maxSpeedKmh, isMetric) + " max", color = MC.TextSecondary, style = MaterialTheme.typography.bodySmall)
+                                            }
+                                            .padding(horizontal = 14.dp, vertical = 11.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        // Vehicle Name Column
+                                        Column(modifier = Modifier.width(130.dp)) {
                                             Text(
-                                                text = if (row.stopCount < 0) "— stops" else "${row.stopCount} stops",
-                                                color = if (row.stopCount < 0) MC.TextTertiary else MC.TextSecondary,
-                                                style = MaterialTheme.typography.bodySmall
+                                                text = row.deviceName,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MC.TextPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
+                                            if (row.failed) {
+                                                Text(
+                                                    text = "Sync error",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MC.StatusOffline
+                                                )
+                                            }
                                         }
+
+                                        // Distance Column
+                                        Text(
+                                            text = UnitFormatter.distance(row.totalDistanceKm, isMetric),
+                                            modifier = Modifier.width(95.dp),
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MC.AccentPrimary,
+                                            textAlign = TextAlign.End
+                                        )
+
+                                        // Avg Speed Column
+                                        Text(
+                                            text = UnitFormatter.speed(row.avgSpeedKmh, isMetric),
+                                            modifier = Modifier.width(90.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MC.TextSecondary,
+                                            textAlign = TextAlign.End
+                                        )
+
+                                        // Max Speed Column
+                                        Text(
+                                            text = UnitFormatter.speed(row.maxSpeedKmh, isMetric),
+                                            modifier = Modifier.width(90.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = if (row.maxSpeedKmh > 100) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (row.maxSpeedKmh > 100) MC.StatusOffline else MC.TextSecondary,
+                                            textAlign = TextAlign.End
+                                        )
+
+                                        // Moving Duration
+                                        Text(
+                                            text = com.example.util.TelemetrySanitizerService.formatDurationCompact(row.movingDurationMs),
+                                            modifier = Modifier.width(85.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MC.TextSecondary,
+                                            textAlign = TextAlign.End
+                                        )
+
+                                        // Idle Duration
+                                        Text(
+                                            text = com.example.util.TelemetrySanitizerService.formatDurationCompact(row.idleDurationMs),
+                                            modifier = Modifier.width(85.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MC.TextSecondary,
+                                            textAlign = TextAlign.End
+                                        )
+
+                                        // Stops
+                                        Text(
+                                            text = if (row.stopCount < 0) "…" else row.stopCount.toString(),
+                                            modifier = Modifier.width(75.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (row.stopCount < 0) MC.TextTertiary else MC.TextPrimary,
+                                            textAlign = TextAlign.End
+                                        )
+
+                                        // Violations
+                                        Text(
+                                            text = if (row.speedingViolations < 0) "…" else row.speedingViolations.toString(),
+                                            modifier = Modifier.width(85.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = if (row.speedingViolations > 0) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (row.speedingViolations < 0) MC.TextTertiary else if (row.speedingViolations > 0) MC.StatusOffline else MC.TextSecondary,
+                                            textAlign = TextAlign.End
+                                        )
+
+                                        // Fuel
+                                        Text(
+                                            text = String.format(java.util.Locale.US, "%.1f", row.fuelLiters),
+                                            modifier = Modifier.width(80.dp),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MC.TextSecondary,
+                                            textAlign = TextAlign.End
+                                        )
                                     }
+                                    HorizontalDivider(color = MC.Surface2, thickness = 0.5.dp)
                                 }
                             }
                         }
